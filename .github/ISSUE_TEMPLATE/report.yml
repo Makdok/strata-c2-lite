@@ -1,0 +1,22 @@
+name: Report from another PC
+description: Speed, a crash, or anything that did not work. Good or bad, it helps.
+body:
+  - type: textarea
+    id: pc
+    attributes:
+      label: Your PC
+      description: Card and its memory, driver, processor, RAM, version of Windows. bench.py prints this line.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The table of bench.py, or what you did, what you expected and what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, if something failed
+      description: The last lines of c2-lite\data\engine.log and c2-lite\data\server.log. Read them before you paste them, they contain folder names of your PC.
