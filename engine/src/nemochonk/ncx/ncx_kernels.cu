@@ -233,6 +233,13 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+        case DC_IQ1_S:
+        case DC_Q2_K:
+        case DC_Q5_K:
+        case DC_Q6_K:
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = iq_sb_dec_dev(code, sb, lane * 8 + k);
+            break;
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
