@@ -1,6 +1,6 @@
 # Mistral 5 Nano (NemoChonk 95B-A7B) on an RX 7900 XTX: faster prompt reading
 
-This branch is [Strata](https://github.com/Niko1221/Strata) 0.2.43 with a new prompt-reading path for RDNA3 cards, on Linux and ROCm. It has never run on a real card yet.
+This branch is [Strata](https://github.com/Niko1221/Strata) 0.2.43 with a new prompt-reading path for RDNA3 cards, on Linux and ROCm.
 
 **Everything is in [amd/README.md](../amd/README.md)**: build it, check it on your card, measure it, use it.
 

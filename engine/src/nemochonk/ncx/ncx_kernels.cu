@@ -1357,6 +1357,17 @@ void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cud
 #endif
 namespace ncx {
 
+// rdna3: router ids + latent of a decode window written straight into mapped (fine-grained) host memory: one small launch on the compute queue
+// instead of two copy commands between kernels. The caller waits on an event recorded behind it.
+__global__ void k_router_to_host(const int* __restrict__ ids, const uint32_t* __restrict__ lat, int K10, int LAT2, int* __restrict__ h_ids, uint32_t* __restrict__ h_lat) {
+    const int t = blockIdx.x, i = threadIdx.x;
+    if (i < K10) h_ids[t * K10 + i] = ids[t * K10 + i];
+    if (h_lat) for (int j = i; j < LAT2; j += blockDim.x) h_lat[(size_t)t * LAT2 + j] = lat[(size_t)t * LAT2 + j];
+}
+void launch_router_to_host(const int* ids, const __nv_bfloat16* lat, int T, int K10, int LATN, int* h_ids, uint32_t* h_lat, cudaStream_t st) {
+    k_router_to_host<<<T, 128, 0, st>>>(ids, reinterpret_cast<const uint32_t*>(lat), K10, LATN / 2, h_ids, h_lat);
+}
+
 // kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
 __global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
                                unsigned long long* __restrict__ sink) {
@@ -1575,6 +1586,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
+#include "ncx_topk_par.cuh"
 #if defined(STRATA_USE_HIP)
 #include "ncx_r3_gate.cuh"
 #include "ncx_r3_flow.cuh"
@@ -2056,6 +2068,10 @@ size_t dsa_score_elems(size_t elems, size_t) { return elems; }
 bool launch_gate_gemm_f32(const __nv_bfloat16*, const __nv_bfloat16*, float*, int, int, int, cudaStream_t) { return false; }
 #endif
 
+bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
+    return dsapp::launch_topk_par(scores, stride, topk_out, pos_start, T, topk, scratch, scratch_words, st);
+}
+
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
@@ -2207,6 +2223,13 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+}
+#endif
+
+#if defined(STRATA_USE_HIP)
+bool launch_gdp_in6(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* w_decay, int n_decay,
+                    const __nv_bfloat16* w_beta, int n_beta, const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    return hipiq::launch_gdp_in6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
 #endif
 
