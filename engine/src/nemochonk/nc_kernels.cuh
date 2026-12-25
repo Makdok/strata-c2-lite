@@ -272,7 +272,10 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream);
+                        bool bias_in_score_space, cudaStream_t stream, int32_t* h_ids = nullptr);  // h_ids: a second copy in mapped host memory
+void nc_gate_down(const __nv_bfloat16* A, const __nv_bfloat16* W1, const __nv_bfloat16* W2, float* C1, __nv_bfloat16* C2, __nv_bfloat16* H2,
+                  int M, int N1, int N2, int K, cudaStream_t stream);
+void nc_combine_norm(const float* y, const float* wts, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int K10, float eps, cudaStream_t stream);
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,

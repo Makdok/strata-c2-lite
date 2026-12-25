@@ -78,6 +78,9 @@ bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st);
+bool launch_gdp_in6(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* w_decay, int n_decay,
+                    const __nv_bfloat16* w_beta, int n_beta, const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);  // HIP; false = not handled
+void launch_router_to_host(const int* ids, const __nv_bfloat16* lat, int T, int K10, int LATN, int* h_ids, uint32_t* h_lat, cudaStream_t st);  // h_*: device pointers of mapped host memory; h_lat may be null
 void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st);
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st);
 void launch_gemv_q8f_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y,
@@ -142,6 +145,7 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
 int dsa_score_rows(int rows);                           // query rows to score at once when the score buffer holds `rows` of them
 size_t dsa_score_elems(size_t elems, size_t max_ctx);   // floats of the score buffer, given the shipped size
 bool launch_gate_gemm_f32(const __nv_bfloat16* x, const __nv_bfloat16* w, float* y, int M, int N, int K, cudaStream_t st);  // false = use nc_bf16_linear_f32()
+bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st);  // Strata 0.2.44
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);

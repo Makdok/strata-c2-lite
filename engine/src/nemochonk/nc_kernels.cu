@@ -3637,7 +3637,7 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
                                       int32_t* __restrict__ topk_ids,
                                       float* __restrict__ topk_weights,
                                       int E, int K, float routed_scale,
-                                      bool bias_in_score_space) {
+                                      bool bias_in_score_space, int32_t* __restrict__ h_ids) {
     // 1 block of 256 threads per token; each thread holds 2 experts in registers (E <= 512)
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -3711,6 +3711,7 @@ __global__ void k_moe_router_topk_par(const float* __restrict__ logits,
         if (tid == 0) {
             const bool valid_win = (wi >= 0 && wi < E);
             ids[k] = valid_win ? wi : 0;
+            if (h_ids) h_ids[t * K + k] = valid_win ? wi : 0;
             const float safe_ws = valid_win ? ws : 0.0f;
             s_out_w[k] = safe_ws;
             sum_w += safe_ws;
@@ -3789,16 +3790,100 @@ __global__ void __launch_bounds__(32) k_moe_router_topk_warp(const float* __rest
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream) {
+                        bool bias_in_score_space, cudaStream_t stream, int32_t* h_ids) {
     static const bool warp_ok = std::getenv("NCX_TOPK_WARP") != nullptr;  // measured slower than the block kernel on the PRO 6000 (147 vs 151.6 tok/s): opt-in
-    if (warp_ok && E <= 512 && K <= 16) {
+    if (warp_ok && !h_ids && E <= 512 && K <= 16) {
         ncpdl::launch(k_moe_router_topk_warp, dim3(T), dim3(32), 0, stream,
             router_logits, router_biases, topk_ids, topk_weights, E, K, routed_scale, bias_in_score_space);
         return;
     }
     ncpdl::launch(k_moe_router_topk_par, dim3(T), dim3(256), 0, stream,
         router_logits, router_biases, topk_ids, topk_weights,
-        E, K, routed_scale, bias_in_score_space);
+        E, K, routed_scale, bias_in_score_space, h_ids);
+}
+
+// ============================================================================
+// 6a. rdna3: fewer launches on the routed-expert side of a decode window (NCX_XCHAIN). Same sums in the same order as the kernels they replace.
+// ============================================================================
+// router gate (N1 rows, float out) + latent down projection (N2 rows, bf16 out, optional copy in mapped host memory) in one grid
+template <int M_CONST>
+__global__ void __launch_bounds__(128) k_gate_down(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W1, const __nv_bfloat16* __restrict__ W2,
+                                                   float* __restrict__ C1, __nv_bfloat16* __restrict__ C2, __nv_bfloat16* __restrict__ H2, int N1, int N2, int K) {
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= N1 + N2) return;
+    const bool gate = r < N1;
+    const int row = gate ? r : r - N1;
+    const int K8 = K >> 3;
+    const uint4* w_row = reinterpret_cast<const uint4*>((gate ? W1 : W2) + (int64_t)row * K);
+    float acc[M_CONST], accb[M_CONST];
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) { acc[m] = 0.0f; accb[m] = 0.0f; }
+    for (int j = lane; j < K8; j += 32) {
+        const uint4 wv = nc_ld_cs_u4(w_row + j);
+        const float2 w0 = nc_bf162_to_f32x2_dev(wv.x), w1 = nc_bf162_to_f32x2_dev(wv.y), w2 = nc_bf162_to_f32x2_dev(wv.z), w3 = nc_bf162_to_f32x2_dev(wv.w);
+        #pragma unroll
+        for (int m = 0; m < M_CONST; ++m) {
+            const uint4 av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t)m * K) + j);
+            const float2 a0 = nc_bf162_to_f32x2_dev(av.x), a1 = nc_bf162_to_f32x2_dev(av.y), a2 = nc_bf162_to_f32x2_dev(av.z), a3 = nc_bf162_to_f32x2_dev(av.w);
+            acc[m]  = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, acc[m]))));
+            accb[m] = fmaf(w2.x, a2.x, fmaf(w2.y, a2.y, fmaf(w3.x, a3.x, fmaf(w3.y, a3.y, accb[m]))));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M_CONST; ++m) {
+        const float s = warp_reduce_sum(acc[m] + accb[m]);
+        if (lane == 0) {
+            if (gate) C1[(int64_t)m * N1 + row] = s;
+            else {
+                const __nv_bfloat16 b = nc_f32_to_bf16_dev(s);
+                C2[(int64_t)m * N2 + row] = b;
+                if (H2) H2[(int64_t)m * N2 + row] = b;
+            }
+        }
+    }
+}
+void nc_gate_down(const __nv_bfloat16* A, const __nv_bfloat16* W1, const __nv_bfloat16* W2, float* C1, __nv_bfloat16* C2, __nv_bfloat16* H2,
+                  int M, int N1, int N2, int K, cudaStream_t stream) {
+    const int g = (N1 + N2 + 3) / 4;
+    switch (M) {
+#define NCX_GD(m) case m: k_gate_down<m><<<g, 128, 0, stream>>>(A, W1, W2, C1, C2, H2, N1, N2, K); break;
+        NCX_GD(1) NCX_GD(2) NCX_GD(3) NCX_GD(4) NCX_GD(5) NCX_GD(6) NCX_GD(7) NCX_GD(8)
+#undef NCX_GD
+        default: break;
+    }
+}
+// weighted sum of the K10 expert outputs (rounded to bf16 as k_expert_combine does) + RMS norm; H = 768
+__global__ void __launch_bounds__(256) k_combine_norm(const float* __restrict__ y, const float* __restrict__ wts, const __nv_bfloat16* __restrict__ w,
+                                                      __nv_bfloat16* __restrict__ out, int K10, float eps, int Hdiv) {
+    constexpr int H = 768;  // Hdiv = 768 too, at run time: a constant divisor is compiled to other rounding than k_rmsnorm_tmpl's
+
+    __shared__ float s_warp[8];
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    float x[3], sumsq = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float acc = 0.0f;
+        for (int k = 0; k < K10; ++k) {
+            const float wk = wts[t * K10 + k];
+            if (wk != 0.f) acc = fmaf(y[((size_t)t * K10 + k) * H + tid + c * 256], wk, acc);
+        }
+        x[c] = nc_bf16_to_f32_dev(nc_f32_to_bf16_dev(acc));
+        sumsq = fmaf(x[c], x[c], sumsq);
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)Hdiv + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) out[(size_t)t * H + tid + c * 256] = nc_f32_to_bf16_dev(x[c] * inv_rms * nc_bf16_to_f32_dev(w[tid + c * 256]));
+}
+void nc_combine_norm(const float* y, const float* wts, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int K10, float eps, cudaStream_t stream) {
+    k_combine_norm<<<T, 256, 0, stream>>>(y, wts, w, out, K10, eps, 768);
 }
 
 // ============================================================================

@@ -2,12 +2,16 @@
 
 Strata 0.2.43's NemoChonk engine with a new prompt-reading path for RDNA3 (`gfx1100`), for the ISTA-DASLab GGUF files (`IQ1_S` to `IQ3_S`) and Strata's own packs.
 
-**It has never run on a real card.** It was written without one: the compiled GPU code was checked instruction by instruction in an emulator, against Strata's kernels. The first real run is yours, so the kernels are checked on your card before anything else.
+Measured on an RX 7900 XTX (24 GB, 2,300 MHz, 294 W, ROCm 7.2.4, Ryzen 9 7945HX, 92 GB of RAM), `IQ3_S` with the DMTP5 drafter, no switches set, tokens per second:
 
-| | Strata 0.2.42, measured by rdna3-moe-tuning | expected here (simulated, 2,300 MHz) |
+| | prompt reading only | with the writing changes |
 |---|---|---|
-| read 4K / 32K, tok/s | 1,640 / 1,515 | 3,500 to 5,000 |
-| write | 106 / 97 | about the same |
+| read 4K / 32K (engine alone) | 2,952 / 3,683 | 3,017 / 3,683 |
+| read a 45K chat (server) | 3,495 | 3,497 |
+| write, short prompts, greedy / temperature 1 | 107 / 77 | 158 / 147 |
+| write in the 45K chat, greedy / temperature 1 | 87 / 73 | 109 / 116 |
+
+The check of the kernels reports `ERROR` for 4 of 55 cases on this card, all GDP recurrence: a few outputs differ from the token by token kernel (gap with the shipped kernel 2.5e-07).
 
 ## 1. Build
 
@@ -40,11 +44,7 @@ EXE=$PWD/build-amd/strata-nemochonk /path/to/engine/rdna3/nemochonk.sh serve
 
 Then `rdna3/xbench.py` measures it like any other engine there: same server, same options.
 
-`NCX_HOST_WRITE`, `NCX_GDP_IN6`, `NCX_X2_UNROLL`, `NCX_IQ_RA` and `NCX_XCHAIN` do not exist here, so writing is slower than with that repo's own build. To have both, apply this change to it (`nemochonk/` at 9ee77f5):
-
-```sh
-git apply -p2 --directory=nemochonk /path/to/strata-rx7900xtx/amd/for-rdna3-moe-tuning.patch
-```
+On a discrete RDNA3 card with 22 GB or more and a `.gguf` model, the writing switches (`r3_decode_defaults()` in `ncx_main.cu`) are set by themselves. A variable you set wins. Missing experts are then computed by the processor while drafting (16 threads or more): it rounds differently, so the wording of an answer can change from run to run.
 
 ## 4. Turn parts off
 
@@ -58,6 +58,7 @@ git apply -p2 --directory=nemochonk /path/to/strata-rx7900xtx/amd/for-rdna3-moe-
 | `NCX_GDP_SCAN=2` | GDP recurrence | no, tiny rounding differences |
 | `NCX_R3_GATE=0` | router | no, tiny rounding differences |
 | `NCX_R3_ORDER=0` | mixer computed while experts are copied | yes |
+| `NCX_R3_DECODE=0` | writing: all the switches set by themselves | no, see above |
 | `NCX_SERVE_SUPER=0` | reading in large batches in the server | yes |
 | `NCX_R3_FLOW=0`, `NCX_R3_RELAY=0` | writing: expert requests without a stream wait, promotions copied by a helper thread | yes |
 
