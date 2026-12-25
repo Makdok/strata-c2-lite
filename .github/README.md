@@ -23,7 +23,7 @@ RTX 5060 8 GB, Ryzen 7 5700X, 32 GB of DDR4-3200, Windows 11, 24 December 2026, 
 
 | You have | Take |
 |---|---|
-| an RTX 50 card, 32 GB of RAM, Windows, and want this model | this fork |
+| an RTX 30, 40 or 50 card, 32 GB of RAM, Windows, and want this model | this fork. Only an RTX 5060 was tried: a report from an RTX 30 or 40 is welcome |
 | another card, another system or another model | [Strata](https://github.com/Niko1221/Strata) or [llama.cpp](https://github.com/ggml-org/llama.cpp) |
 
 ## Start
