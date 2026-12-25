@@ -31,7 +31,7 @@ if (-not $NoBuild) {
         & subst $cudaDrive $Cuda.TrimEnd('\', '/')
         New-Item -ItemType Directory -Force "$repoDrive\c2-lite\build\tmp" | Out-Null
         $env:TEMP = $env:TMP = "$repoDrive\c2-lite\build\tmp"
-        & powershell -NoProfile -ExecutionPolicy Bypass -File "$repoDrive\c2-lite\build.ps1" -Cuda "$cudaDrive\" -Jobs $Jobs -Clean
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "$repoDrive\c2-lite\build.ps1" -Cuda "$cudaDrive\" -Arch '86;89;120a' -Jobs $Jobs -Clean
         if ($LASTEXITCODE -ne 0) { Stop-Package 'the build failed.' }
     }
     finally {
@@ -41,6 +41,7 @@ if (-not $NoBuild) {
     }
 }
 foreach ($f in $Engine, $ArchFile) { if (-not (Test-Path -LiteralPath $f)) { Stop-Package "no such file: $f. Build the engine first, without -NoBuild." } }
+if ("$(Get-Content -LiteralPath $ArchFile -TotalCount 1)".Trim() -ne '86;89;120a') { Stop-Package 'the engine in engine\ is not the one for RTX 30, 40 and 50. Run this without -NoBuild.' }
 
 # --- Nothing about this PC in the program
 $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Engine))
@@ -51,11 +52,11 @@ foreach ($s in @($env:USERNAME, $env:COMPUTERNAME) + @($folders | ForEach-Object
 $text = $null
 
 # --- The files
-$name = "strata-c2-lite-$Version-win64-rtx50"
+$name = "strata-c2-lite-$Version-win64-rtx30-40-50"
 $dist = Join-Path $Here 'dist'
 $stage = Join-Path $dist $name
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -Confirm:$false }
-$skip = '^terminal/(tests|bench|crates|integrations)/|/test_[^/]*\.py$|/conftest\.py$|^c2-lite/(package\.ps1|\.gitignore)$'
+$skip = '^terminal/(tests|bench|crates|integrations)/|/test_[^/]*\.py$|/conftest\.py$|^c2-lite/(package\.ps1|\.gitignore|linux\.py|[a-z]+\.sh|requirements-cuda-linux\.txt)$'
 $files = @(& git -C $root -c core.quotepath=off ls-files -- c2-lite terminal LICENSE | Where-Object { $_ -and $_ -notmatch $skip })
 if (-not $files) { Stop-Package 'git lists no file.' }
 foreach ($f in $files) {
@@ -72,7 +73,7 @@ foreach ($d in 'msvcp140.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140.dll', '
 foreach ($n in 'strata-static-components.txt', 'microsoft-vc-runtime.txt') { Copy-Item -LiteralPath "$root\tools\packaging\notices\$n" -Destination "$stage\notices" }
 Copy-Item -LiteralPath "$root\engine\src\nemochonk\NOTICE.md" -Destination "$stage\notices\nemochonk-engine.md"
 [IO.File]::WriteAllText("$stage\README.txt", @"
-strata-c2-lite ${Version}: Contour C2-Lite (Mistral 5 Nano 95B-A7B in 2.4 bits) on an RTX 50 card with 8 GB and 32 GB of RAM, Windows.
+strata-c2-lite ${Version}: Contour C2-Lite (Mistral 5 Nano 95B-A7B in 2.4 bits) on an RTX 30, 40 or 50 card with 8 GB and 32 GB of RAM, Windows.
 An unofficial fork of Strata by Niko1221 (MIT). Instructions: c2-lite\README.md
 
 In short, in a PowerShell window opened in this folder:

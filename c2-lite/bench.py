@@ -11,6 +11,8 @@ import argparse
 import ctypes
 import http.client
 import json
+import platform
+import shutil
 import subprocess
 import sys
 import threading
@@ -64,14 +66,18 @@ def ask(url, model, text, max_tokens):
 
 def smi(query):
     try:
-        o = subprocess.run(["nvidia-smi", "--query-gpu=" + query, "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
+        o = subprocess.run([shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=" + query, "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10).stdout
         return [x.strip() for x in o.splitlines()[0].split(",")]
     except (OSError, IndexError, subprocess.SubprocessError):
         return None
 
 
 def ram():
-    """(installed, free) in GiB, or None outside Windows."""
+    """(installed, free) in GiB, or None on another system than Windows and Linux."""
+    if sys.platform.startswith("linux"):
+        with open("/proc/meminfo") as f:
+            m = {k: int(v.split()[0]) / 2 ** 20 for k, v in (line.split(":") for line in f)}
+        return m["MemTotal"], m["MemAvailable"]
     if sys.platform != "win32":
         return None
 
@@ -93,6 +99,15 @@ def machine():
             out.append(winreg.QueryValueEx(k, "ProcessorNameString")[0].strip())
         out.append(f"{round(ram()[0])} GB of RAM")
         out.append(f"Windows build {sys.getwindowsversion().build}")
+    if sys.platform.startswith("linux"):
+        with open("/proc/cpuinfo") as f:
+            out.append(next((line.split(":", 1)[1].strip() for line in f if line.startswith("model name")), "unknown processor"))
+        out.append(f"{round(ram()[0])} GB of RAM")
+        try:
+            system = platform.freedesktop_os_release().get("PRETTY_NAME", "Linux")
+        except OSError:
+            system = "Linux"
+        out.append(f"{system}, kernel {platform.release()}" + (" (WSL)" if "microsoft" in platform.release().lower() else ""))
     return " | ".join(out)
 
 

@@ -4,7 +4,7 @@ How to install, start, stop and measure it. How the engine works and how it was 
 
 ## You need
 
-- **An NVIDIA RTX 50 card with 8 GB or more.** Only an RTX 5060 8 GB was tried.
+- **An NVIDIA RTX 30, 40 or 50 card with 8 GB or more.** Only an RTX 5060 8 GB was tried: see [Another card](#another-card).
 - **32 GB of RAM**, with about 22 GiB free when the model starts. It takes almost all of it.
 - **Windows 10 or 11, 64-bit** (tried on Windows 11) and an NVIDIA driver 576.57 or newer (tried with 621.47).
 - Python 3.10 or newer, 64-bit. If it is missing: `winget install Python.Python.3.13`, then open a new terminal.
@@ -69,17 +69,18 @@ You need the CUDA Toolkit 12.9 and Visual Studio 2022, or its Build Tools, with 
 powershell -ExecutionPolicy Bypass -File c2-lite\build.ps1
 ```
 
-Then run `setup.ps1` as above. `build.ps1` says at its top how to build the test programs.
+Then run `setup.ps1` as above. The engine is built for the card of this PC. `build.ps1` says at its top how to build it for several cards, and how to build the test programs.
 
 ## Another card
 
-The ready-made engine only contains code for RTX 50 cards, and `setup.ps1` refuses the others. Only the RTX 5060 8 GB was tried. The rest of this list comes from reading the code:
+The ready-made engine contains code for RTX 30, 40 and 50 cards, and each card takes its own. `setup.ps1` refuses older ones. Only the RTX 5060 8 GB was tried. The rest of this list comes from reading the code, except the answers of the RTX 30 and 40 code:
 
 | | |
 |---|---|
 | RTX 50 with 8 to 24 GB | The same path, with more experts on a larger card. |
 | RTX 5090, 32 GB | The whole model fits, and the engine takes Strata's path for that. It was never run with this file. |
-| RTX 40 and 30 | `build.ps1 -Arch 89` or `-Arch 86`. It compiles. It was never run. |
+| RTX 40 and 30 | The same path as RTX 50. Their code was run on the RTX 5060, whose driver can compile it again: the answers are [as close to llama.cpp](HOW-IT-WORKS.md#7-faithfulness). It never ran on one of these cards, so nobody knows how fast it is there. |
+| RTX 20 and older | No. The new kernels need compute capability 8.0. |
 | AMD, Intel | No. The AMD build of this engine does not work in this fork: use [Strata](https://github.com/Niko1221/Strata). |
 
 ## Another file

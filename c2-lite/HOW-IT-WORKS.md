@@ -178,6 +178,8 @@ A defect smaller than the noise stays invisible, and plain code says little abou
 
 The other rows are 2,001 positions each. One change came after these runs: how the engine counts the memory that other programs hold (section 2). The code that runs on the card stayed the same, function by function. The mean loss says how well the text itself was predicted: lower is better. One chunk after the other, the three texts of the kit gave 1.02 (0.98 to 1.06) on 9,503 positions.
 
+**The code for RTX 30 and 40.** On 25 December, two engines built for those cards only (`-Arch 86` and `-Arch 89`) ran on the RTX 5060: its driver compiles their intermediate code again for the card it finds. On the 14 texts, 38,173 positions, then on 2,001 positions after 58,000 tokens, the ratios went from 0.9 to 1.1, for RTX 30 as for RTX 40. This checks the kernels. It says nothing about the speed on those cards, nor about the code NVIDIA's compiler makes for them.
+
 **The kernels one by one**, on real weights of the file:
 
 | Kernels | Compared with | Result |
@@ -245,7 +247,7 @@ For one start: `start.ps1 -Set NAME=VALUE,NAME=VALUE`. For good: `engine_env` in
 | `NCX_C2_HALF`, `NCX_C2_W2`, `NCX_C2_REFILL`, `NCX_C2_BUDGET` | 64,600 / 0.5 / 1.15 / 8 | its two half-lives, the weight of the slow rate, the score ratio to take a slot after a read, the experts exchanged per written token at most |
 | `NCX_C2_XPP`, `NCX_C2_GDP`, `NCX_C2_ONE_SORT` | on | reading kernels: experts, recurrence, one sort per layer |
 | `NCX_C2_TPP` | 2 | reading, trunk: 2 FP16, 1 int8, 0 upstream's BF16 path |
-| `NCX_C2_DPP` | on | reading, sparse attention and residual streams. Off below compute capability 9.0 |
+| `NCX_C2_DPP` | on | reading, sparse attention and residual streams. Off below compute capability 8.0 |
 | `NCX_C2_ASSIST`, `NCX_C2_ASSIST_T`, `NCX_C2_ASSIST_R` | on / 4096 / 0.45 | the processor helps with short reads, up to this length. The last one is the first guess of its cost against PCIe, then measured; negative keeps it fixed |
 | `NCX_PP_SLIM`, `NCX_PP_SMALL` | on | less working memory per token read. Chunks of 2,048 to 512, and fewer transit slots, when room is short |
 | `NCX_PP_PART` | 32768 | length of the parts of a very long prompt, after the first one. 0: never cut |
@@ -271,11 +273,11 @@ For one start: `start.ps1 -Set NAME=VALUE,NAME=VALUE`. For good: `engine_env` in
 | `NCX_PP_FRAC=0.92`, `NCX_PP_LM_FRAC=0.92` | 0.78, 0.35 | share of the expert slots a read may borrow |
 | `NCX_SPEC_SAMPLED=1` | off | drafts for requests with a temperature |
 
-For a GGUF, four of upstream's defaults change: `NCX_GDP_SCAN` 3 instead of 0, `NCX_ADMIT_MARGIN` 1.3 instead of 1, `NCX_CPU_SPIN_US` 2000 instead of 200, and `NCX_KEEP_HOMELESS` is off without a profile. The writing graphs and the new sparse attention need the attention cache in BF16 (`--kv bf16` in `config.json`). With another type, upstream's path does the work (not tried).
+For a GGUF, five of upstream's defaults change. The processor computes missing experts on every PC with 6 threads or more: upstream stops it when the card is linked at 18 GB/s or more, when an RTX 30 or 40 holds 35 % of the experts, and below 8 threads (`NCX_CPU_EXPERTS=0` stops it here). Version 0.1 kept these rules, and wrote with upstream's slower path on such a PC. The others: `NCX_GDP_SCAN` 3 instead of 0, `NCX_ADMIT_MARGIN` 1.3 instead of 1, `NCX_CPU_SPIN_US` 2000 instead of 200, and `NCX_KEEP_HOMELESS` is off without a profile. The writing graphs and the new sparse attention need the attention cache in BF16 (`--kv bf16` in `config.json`). With another type, upstream's path does the work (not tried).
 
 ## 10. Limits, and what was not tested
 
-- **Any other PC or card.** The new kernels only ran on an RTX 50 (compute capability 12.0). They compile for RTX 40 and 30, and nothing more was done there. Below 9.0 (RTX 40 and older), only the sparse attention and the residual streams go back to upstream's kernels by themselves. With the switches above at 0, the others do too. [README.md](README.md#another-card) says what to expect, from reading the code.
+- **Any other PC or card.** Everything ran on one RTX 5060, the code for RTX 30 and 40 too (section 7). No speed was measured on another card, and none of the settings was tuned for one. [README.md](README.md#another-card) says what to expect, from reading the code.
 - **Less than 32 GB of RAM**, Linux, two cards, images.
 - **AMD cards.** From reading the code, the AMD (HIP) build of this engine cannot be made in this fork, for any file: the new parts are not in it. Use upstream there.
 - **Another file.** `setup.ps1` refuses another tokenizer or chat template, and the engine refuses a header that contradicts one of the 20 constants it is built with ([README.md](README.md#another-file)). No other file was tried, and Strata's own packs of this model family were not run with this build.

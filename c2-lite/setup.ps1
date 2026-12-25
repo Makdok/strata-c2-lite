@@ -69,7 +69,7 @@ if ($CheckHash) {
 if (-not (Test-Path -LiteralPath $Engine)) { Stop-Setup "No engine in $EngineDir.`n         Take the ready-made zip from the Releases page of this repository, or build it: .\build.ps1 (see README.md)." }
 $arch = if (Test-Path -LiteralPath $ArchFile) { "$(Get-Content -LiteralPath $ArchFile -TotalCount 1)".Trim() } else { '120a' }
 $needs = $arch -split '[^0-9a-z]+' | ForEach-Object { ($_ -replace '^(\d+)(\d)[a-z]?$', '$1.$2') -as [version] } | Where-Object { $_ } | Sort-Object | Select-Object -First 1
-if ($needs -and -not ($cards | Where-Object { $has = $_[2] -as [version]; -not $has -or $has -ge $needs })) { Stop-Setup "this engine needs a card of compute capability $needs or more (12.0 is RTX 50). See `"Another card`" in README.md." }
+if ($needs -and -not ($cards | Where-Object { $has = $_[2] -as [version]; -not $has -or $has -ge $needs })) { Stop-Setup "this engine needs a card of compute capability $needs or more (8.6 is RTX 30, 8.9 RTX 40, 12.0 RTX 50). See `"Another card`" in README.md." }
 
 # --- Python
 if (-not (Test-Path -LiteralPath $VenvPython)) {
