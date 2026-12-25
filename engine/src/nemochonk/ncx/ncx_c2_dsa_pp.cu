@@ -860,7 +860,7 @@ int card_sm() {
 }  // namespace
 
 bool dpp_on() {
-    static const bool on = (!std::getenv("NCX_C2_DPP") || std::atoi(std::getenv("NCX_C2_DPP")) != 0) && card_sm() >= 90;
+    static const bool on = (!std::getenv("NCX_C2_DPP") || std::atoi(std::getenv("NCX_C2_DPP")) != 0) && card_sm() >= 80;  // cp.async and mma.sync
     return on;
 }
 

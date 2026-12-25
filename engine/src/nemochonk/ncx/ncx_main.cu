@@ -41,6 +41,7 @@
 #include <mutex>
 #include <new>
 #include <random>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,9 @@
 #include <vector>
 #if !defined(_WIN32) && defined(__x86_64__)
 #include <xmmintrin.h>  // _mm_pause, _mm_sfence: windows.h brings them on Windows
+#endif
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+#include <dlfcn.h>  // NVML, in ncx_card_free
 #endif
 
 using namespace strata::nemochonk;
@@ -193,11 +197,12 @@ static double ncx_host_avail_bytes() {
 }
 #endif
 
-// What is free on the whole card (Windows, NVIDIA). Windows tells a program what it may use, not what the others hold: with 1.3 GiB held by a browser, cudaMemGetInfo gave the figure of a free
+// What is free on the whole card (NVIDIA). Windows tells a program what it may use, not what the others hold: with 1.3 GiB held by a browser, cudaMemGetInfo gave the figure of a free
 // card, the engine filled the card, and Windows moved memory between the card and the RAM all the time (RTX 5060: 20,480 tokens read after 173 s, against 113,427 in 33 s on a free card). NVML
-// (nvml.dll, installed with every driver) counts every program. false when it cannot answer, on an integrated card, or with NCX_VRAM_NVML=0
+// (nvml.dll, installed with every driver) counts every program. false when it cannot answer, on an integrated card, or with NCX_VRAM_NVML=0. On Linux cudaMemGetInfo already counts every
+// program; under WSL, Windows holds the card and the same thing happens as on Windows
 static bool ncx_card_free(size_t& out) {
-#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP)
     struct Memory { unsigned long long total, free, used; };
     static int (*mem)(void*, Memory*) = nullptr;
     static void* handle = nullptr;
@@ -206,11 +211,18 @@ static bool ncx_card_free(size_t& out) {
         const char* v = std::getenv("NCX_VRAM_NVML");
         int integrated = 0;
         if ((v && std::atoi(v) == 0) || cudaGetDevice(&of) != cudaSuccess || cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, of) != cudaSuccess || integrated) return false;
+#if defined(_WIN32)
         const HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto find = [h](const char* name) { return GetProcAddress(h, name); };
+#else
+        void* h = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+        if (!h) h = dlopen("/usr/lib/wsl/lib/libnvidia-ml.so.1", RTLD_NOW);
+        const auto find = [h](const char* name) { return dlsym(h, name); };
+#endif
         if (!h) return false;
-        const auto init = reinterpret_cast<int (*)()>(GetProcAddress(h, "nvmlInit_v2"));
-        const auto by_bus = reinterpret_cast<int (*)(const char*, void**)>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2"));
-        mem = reinterpret_cast<int (*)(void*, Memory*)>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+        const auto init = reinterpret_cast<int (*)()>(find("nvmlInit_v2"));
+        const auto by_bus = reinterpret_cast<int (*)(const char*, void**)>(find("nvmlDeviceGetHandleByPciBusId_v2"));
+        mem = reinterpret_cast<int (*)(void*, Memory*)>(find("nvmlDeviceGetMemoryInfo"));
         char bus[64] = {};
         return init && by_bus && mem && init() == 0 && cudaDeviceGetPCIBusId(bus, (int)sizeof bus, of) == cudaSuccess && by_bus(bus, &handle) == 0;
     }();
@@ -585,7 +597,7 @@ private:
             }
             if (given && now_s() - told > 5) {
                 told = now_s();
-                std::fprintf(stderr, "[ncx] RAM is short: %.2f GiB of expert pages given back to Windows, %.2f GiB free\n", given / 1073741824.0, avail);
+                std::fprintf(stderr, "[ncx] RAM is short: %.2f GiB of expert pages given back to the system, %.2f GiB free\n", given / 1073741824.0, avail);
                 given = 0;
             }
         }
@@ -1820,6 +1832,7 @@ struct Engine {
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
+        if (pack.is_gguf) return true;  // on any link: that +30% was measured without the graphs of ncx_c2_step.inc, which need the CPU for the misses
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
@@ -3109,7 +3122,7 @@ void Engine::setup_experts() {
         int thr = cpu_threads;
         if (thr < 0) {
             const unsigned hc = std::thread::hardware_concurrency();
-            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : 0;
+            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : (pack.is_gguf && hc >= 6) ? 4 : 0;
         }
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
@@ -3155,7 +3168,9 @@ void Engine::setup_experts() {
         }
 #endif
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
-        if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
+        // Not for a GGUF, nor the cut for a fast link below: the token-by-token path (ncx_c2_step.inc) and the sharing of the reads (ncx_c2_assist.inc) need these threads, and those
+        // measures were made without them. An expert that is not on the card is in RAM: the CPU reads it there, the copy path reads it there too and then sends it through the link
+        if (!cpu_explicit && !pack.is_gguf && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (probe_thr > 0 && link_gbs <= 0.0) {
             // Probe pinned H2D bandwidth with ASPM / Gen1 idle wake-up retry (PR #10436) using a light 32 MiB buffer so 8 GB cards never OOM during probe.
             void* hp = nullptr;
@@ -3175,12 +3190,13 @@ void Engine::setup_experts() {
                 }
                 link_gbs = best_gbs;
                 if (!cpu_explicit) {
-                    const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
+                    const bool fast_link = !pack.is_gguf && link_gbs >= acfg.cpu_off_link_gbs;
                     // sp-itl: a fast link no longer switches the CPU experts off by itself: the CPU path is timed against the copy path once the pinned RAM tier exists (below)
                     if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
                     else if (fast_link) thr = 0;
                     else cpu_admit = 2;  // slow link: promote an expert into VRAM after the 2nd CPU-served miss (3 -> 2: +4% 5060 Ti, +5% 4070 Ti)
-                    std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
+                    if (pack.is_gguf) std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s\n", link_gbs, thr > 0 ? "on" : "off");
+                    else std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts %s (off at >= %.0f GB/s)\n", link_gbs, cpu_calib ? "to be timed against the copy path" : thr > 0 ? "on" : "off", acfg.cpu_off_link_gbs);
                 } else {
                     std::fprintf(stderr, "[ncx] host link %.1f GB/s (pinned H2D): CPU experts explicit (%d threads)\n", link_gbs, probe_thr);
                 }
@@ -3259,6 +3275,9 @@ void Engine::setup_experts() {
                     }
                 }
             }
+#else
+            // A PC with 32 GB: what is locked cannot be taken back. As on Windows, some 6 GiB of the experts stay pages of the file, which the kernel takes back when another program needs RAM
+            if (pack.is_gguf && avail_gib < 36.0) ram_budget_gib = std::min(ram_budget_gib, 17.0);
 #endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
@@ -3365,7 +3384,10 @@ void Engine::setup_experts() {
             warmer.reset(new FileWarmer(pack, tier.file_ready));
             double low = 1.25, high = 2.0;
             if (const char* v = std::getenv("NCX_RAM_GUARD")) { if (std::sscanf(v, "%lf,%lf", &low, &high) != 2) low = high = 0; }
-            if (low > 0) {
+#if !defined(_WIN32)
+            low = 0;  // the kernel takes these pages back by itself, and cool_expert() does nothing there
+#endif
+            if (low > 0 && tier.file_bytes > 0) {
                 // The experts that start on the card come last in ram_order because they need no copy then, not because they are little used: when a long context takes their place on the card,
                 // they are the ones to keep in RAM
                 std::vector<int> by_use(ram_order);

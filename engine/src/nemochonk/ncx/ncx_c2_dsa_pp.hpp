@@ -12,7 +12,7 @@
 namespace ncx {
 namespace c2 {
 
-bool dpp_on();  // NCX_C2_DPP=0 turns the kernels of this file off; they also need sm_90 or later
+bool dpp_on();  // NCX_C2_DPP=0 turns the kernels of this file off; they also need sm_80 or later
 
 // ---- the 2,048 positions of each row (4 heads of 128, index keys BF16): the scores, the threshold and the choice, without writing the scores of
 // every position.  Same positions, in the same order, as launch_dsa_indexer_scores_fast + launch_topk_det_fast: same bits of the scores for

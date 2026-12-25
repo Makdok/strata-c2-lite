@@ -227,7 +227,7 @@ if(_nc_target_cuda_archs)
 endif()
 add_executable(ncx ncx/ncx_main.cu ncx/ncx_c2_step.cu ncx/ncx_c2_dsa_pp.cu ncx/ncx_peer.cu $<TARGET_OBJECTS:ncx_kern> ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
-target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
+target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd ${CMAKE_DL_LIBS})
 set_source_files_properties(ncx/ncx_c2_step.cu ncx/ncx_c2_dsa_pp.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")  # the attention kernels of nc_kernels.cu, same bits
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
   $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<BOOL:${NEMOCHONK_PTXAS_VERBOSE}>>:--ptxas-options=-v>)
@@ -305,7 +305,7 @@ endif()
 # c2: number checks of the GGUF codecs on real rows of a model file, against ggml-base (loaded at run time). Not built by default
 add_executable(ncx_c2_test EXCLUDE_FROM_ALL ncx/ncx_c2_test.cpp $<TARGET_OBJECTS:ncx_kern>)
 target_include_directories(ncx_c2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ncx_c2_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart CUDA::cublas Threads::Threads)
+target_link_libraries(ncx_c2_test PRIVATE ncx_cpuexp ncx_zstd CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_c2_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
