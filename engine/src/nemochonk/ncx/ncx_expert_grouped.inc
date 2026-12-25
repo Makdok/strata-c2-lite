@@ -264,7 +264,7 @@ static bool g_grouped_attr[16] = {};
 
 // true when the grouped path ran
 static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
-                                        ExpertScratch& sc, cudaStream_t st) {
+                                        ExpertScratch& sc, cudaStream_t st, int n_present = 0) {
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
@@ -385,17 +385,48 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             int* b_s = gs.wl + 3 * stride;
             int* b_c = gs.wl + 6 * stride;
             k_group_pairs_bucket_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
-            const int g0 = std::min(512, np);
-            const int g1 = std::min(512, np / 17 + 1);
-            const int g2 = np / 33 + 1;
-            k_expert_w1_i8w<1><<<dim3(4096 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.z, e8p, K10, sc.h);
-            if (np > 16) k_expert_w1_i8w<2><<<dim3(4096 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.z, e8p, K10, sc.h);
-            if (np > 32) k_expert_w1_i8w<4><<<dim3(4096 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.z, e8p, K10, sc.h);
-            if (g_probe) g_probe("x_w1");
-            k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-            k_expert_w2_i8w<1><<<dim3(768 / 128, g0), 256, 0, st>>>(tab, gs.order, b_e, b_s, b_c, gs.ng + 0, sc.aq, sc.as, e8p, sc.y);
-            if (np > 16) k_expert_w2_i8w<2><<<dim3(768 / 128, g1), 256, 0, st>>>(tab, gs.order, b_e + stride, b_s + stride, b_c + stride, gs.ng + 1, sc.aq, sc.as, e8p, sc.y);
-            if (np > 32) k_expert_w2_i8w<4><<<dim3(768 / 128, g2), 256, 0, st>>>(tab, gs.order, b_e + 2 * stride, b_s + 2 * stride, b_c + 2 * stride, gs.ng + 2, sc.aq, sc.as, e8p, sc.y);
+            // An expert of the table leaves at most one item in bucket 0 or 1, and at most one item of 33 to 63 pairs next to its items of 64: groups past these bounds find no work.
+            static const int grid_env = r3_env("NCX_R3_GRID");
+            const bool known = n_present > 0 && grid_env != 0;
+            const int present = known ? std::min(512, n_present) : 512;
+            const int g0 = std::min(present, np);
+            const int g1 = std::min(present, np / 17 + 1);
+            const int g2 = (known ? std::min(np / 33, np / 64 + present) : np / 33) + 1;
+            static const int fused_env = r3_env("NCX_R3_EXPERTS");
+            const bool fused = r3::wanted(r3_switch.experts, fused_env);
+#define NCX_HIP_W1(NTM, B, ITEMS, FUSED, Z)                                                                                                                      \
+    k_expert_w1_i8w<NTM, FUSED><<<dim3(4096 / 128, ITEMS), 256, 0, st>>>(tab, gs.order, b_e + (B) * stride, b_s + (B) * stride, b_c + (B) * stride, gs.ng + (B), \
+                                                                         Z, e8p, K10, sc.h, clamp_scale, sc.aq, sc.as)
+            if (fused) {  // sc.h stays free: it holds the INT8 latents, 1792 bytes per token
+                int8_t* zq = reinterpret_cast<int8_t*>(sc.h);
+                k_expert_z_q8_hip<<<g_cur_T, 192, 0, st>>>(sc.z, zq);
+                ++r3_switch.experts_runs;
+                const __nv_bfloat16* z = reinterpret_cast<const __nv_bfloat16*>(zq);
+                NCX_HIP_W1(1, 0, g0, true, z);
+                if (np > 16) NCX_HIP_W1(2, 1, g1, true, z);
+                if (np > 32) NCX_HIP_W1(4, 2, g2, true, z);
+                if (g_probe) g_probe("x_w1");
+            } else {
+                NCX_HIP_W1(1, 0, g0, false, sc.z);
+                if (np > 16) NCX_HIP_W1(2, 1, g1, false, sc.z);
+                if (np > 32) NCX_HIP_W1(4, 2, g2, false, sc.z);
+                if (g_probe) g_probe("x_w1");
+                k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+            }
+#undef NCX_HIP_W1
+#define NCX_HIP_W2(NTM, B, ITEMS, FAST)                                                                                                                          \
+    k_expert_w2_i8w<NTM, FAST><<<dim3(768 / 128, ITEMS), 256, 0, st>>>(tab, gs.order, b_e + (B) * stride, b_s + (B) * stride, b_c + (B) * stride, gs.ng + (B),   \
+                                                                       sc.aq, sc.as, e8p, sc.y)
+            if (fused) {
+                NCX_HIP_W2(1, 0, g0, true);
+                if (np > 16) NCX_HIP_W2(2, 1, g1, true);
+                if (np > 32) NCX_HIP_W2(4, 2, g2, true);
+            } else {
+                NCX_HIP_W2(1, 0, g0, false);
+                if (np > 16) NCX_HIP_W2(2, 1, g1, false);
+                if (np > 32) NCX_HIP_W2(4, 2, g2, false);
+            }
+#undef NCX_HIP_W2
             if (g_probe) g_probe("x_w2");
             return true;
         }
@@ -404,10 +435,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         const int need2_m = 512 + (np + gpc - 1) / gpc;
 #define NCX_HIP_I8_GO(NTM)                                                                                                                                      \
     k_group_pairs_t<16 * (NTM)><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);                     \
-    k_expert_w1_i8w<NTM><<<dim3(4096 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h);                              \
+    k_expert_w1_i8w<NTM, false><<<dim3(4096 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h, 0.f, nullptr, nullptr);  \
     if (g_probe) g_probe("x_w1");                                                                                                                               \
     k_expert_act_q8_hip<<<dim3(4096 / 1024, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);                                           \
-    k_expert_w2_i8w<NTM><<<dim3(768 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
+    k_expert_w2_i8w<NTM, false><<<dim3(768 / 128, need2_m), 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.as, e8p, sc.y);
         if (nt_m >= 4) { NCX_HIP_I8_GO(4) }
         else if (nt_m >= 2) { NCX_HIP_I8_GO(2) }
         else { NCX_HIP_I8_GO(1) }

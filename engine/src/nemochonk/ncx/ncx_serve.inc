@@ -12,7 +12,7 @@
 //
 // Prefix reuse. The attention KV (DSA k/v/indexer keys) is positional and append-only, so a prefix of length L is reused by
 // setting pos = L. The recurrent GDP state (conv tails + SSM, ~28 MiB for all 32 layers) cannot be rolled back, so the engine keeps
-// checkpoints of it (host RAM) at: every 4096 prompt tokens, the end of each prompt, and the end of each generation. A request
+// checkpoints of it (host RAM) at: chunk ends inside a long prompt read (ncx_plan_read), the end of each prompt, and the end of each generation. A request
 // resumes from the checkpoint with the longest token prefix common to the new prompt (it must leave >= 1 token to forward, to get
 // logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
 // diverged overwrote the KV beyond its common prefix.
@@ -72,13 +72,14 @@ struct NcxCkpt {
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, const uint8_t* staged = nullptr) {  // staged: the GDP states are in host memory already (taken inside a super-batch)
     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
         uint8_t* b = c.blob.data() + off;
+        if (staged) { std::memcpy(b, staged + off, ncx_ckpt_layer_bytes()); off += ncx_ckpt_layer_bytes(); continue; }
         CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
@@ -400,6 +401,90 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
+// ---- prompt reads through prefill_super(), as `bench` does (#10480) ----
+// Every engine call of a pool-mode prefill sends the off-card experts over PCIe once, whatever its size. The old loop called forward() on at most 4096 tokens and stopped at
+// every multiple of 4096 (where the checkpoints were taken): one full upload per 4096 tokens, and two for a short read across such a multiple.
+//   NCX_SERVE_SUPER      0 = the old loop, unchanged. 1 (default) = prefill_super() for a read of two chunks or more, one uncut forward() for a shorter one.
+//                        2 = prefill_super() for every read on a borrowed chunk (what bench does). Also when the experts take the kernels of ncx_r3_iq.cuh: forward() does not have them.
+//   NCX_SERVE_CKPT_STEP  tokens between the checkpoints inside a read of more than 4096 tokens, rounded up to whole chunks (its last two chunk ends always get one).
+//                        0 / unset = 4096, wider for a long read so that it leaves room in the list for the next turns. < 0 = none.
+struct NcxReadPlan {
+    struct Pass { int o, M; bool super; };
+    std::vector<Pass> passes;  // the engine calls, in order: together exactly [o, n)
+    std::vector<int> ck;       // ascending positions < n that get a checkpoint; each one is the end of a chunk
+};
+
+// [o, end) is the body of the read, [end, n) its trailing [THINK] / [/THINK] tokens (end == n: none). C = rows per chunk, cap = rows one prefill_super() can hold (0: not available).
+static NcxReadPlan ncx_plan_read(int o, int end, int n, int C, int cap, bool super_single, int max_ckpts, int ck_step) {
+    NcxReadPlan p;
+    const int L = end - o;
+    const int r = (L > C && L % C <= 8) ? L % C : 0;  // 1..8 rows past the last whole chunk: one decode-sized forward() at the very end (it gives the borrow back), not a chunk of the super-batch
+    const int body = L - r;
+    const int nc = (body + C - 1) / C;
+    int K = cap <= 0 ? 1 : (body <= cap ? nc : std::max(1, cap / C));  // chunks in one pass
+    const bool sup = cap > 0 && body > 8 && (K > 1 || super_single);
+    if (!sup) K = 1;
+    const int np = (nc + K - 1) / K;
+    int at = o;
+    for (int i = 0; i < np; ++i) {  // as few passes as possible, all of the same size (+- one chunk): a short last one would pay a whole upload for a few rows
+        const int M = std::min((nc / np + (i < nc % np ? 1 : 0)) * C, o + body - at);
+        p.passes.push_back({at, M, sup});
+        at += M;
+    }
+    if (r) p.passes.push_back({at, r, false});
+    if (end < n) p.passes.push_back({end, n - end, false});
+    if (max_ckpts > 0 && ck_step >= 0) {
+        const int keep = std::max(1, max_ckpts - 4);
+        const int step = ck_step > 0 ? ck_step : std::max(4096, (L + keep - 1) / keep);
+        const int stride = std::max(1, step / C + (step % C != 0));
+        // from the end: the last two chunk ends (the same text with another question goes on from one of them), then one every `stride` chunks
+        for (int j = L > 4096 ? (L - 1) / C : 0; j >= 1 && (int)p.ck.size() < max_ckpts; j -= p.ck.size() < 2 ? 1 : stride) p.ck.push_back(o + j * C);
+        std::reverse(p.ck.begin(), p.ck.end());
+    }
+    if (max_ckpts > 0 && end < n) p.ck.push_back(end);
+    return p;
+}
+
+// Host memory for the GDP states copied out while a super-batch runs. Pinned, so that the copies do not block the host (a pageable one is synchronous on HIP); pageable if that is refused.
+static uint8_t* ncx_snap_stage(size_t bytes) {
+    static uint8_t* pin = nullptr;
+    static size_t pin_cap = 0;
+    static bool refused = false;
+    static std::vector<uint8_t> heap;
+    if (bytes > pin_cap && !refused) {
+        if (pin) CK(cudaFreeHost(pin));
+        pin = nullptr;
+        pin_cap = 0;
+        if (cudaMallocHost(&pin, bytes) == cudaSuccess) pin_cap = bytes;
+        else { (void)cudaGetLastError(); pin = nullptr; refused = true; }
+    }
+    if (bytes <= pin_cap) return pin;
+    if (heap.size() < bytes) heap.resize(bytes);
+    return heap.data();
+}
+
+// Drafter cells for the T rows whose final hidden is in d_final_h, one piece of scratch_rows per mtp_prefill_chunk() call and a sync before each: mtp_kv_only() would loop over the
+// pieces by itself, but embed_rows() fills ONE pinned buffer and only queues its copy, so a later piece overwrites token rows the card has not read yet.
+static void ncx_mtp_rows(Engine& e, const int* ids, int o, int T, int n, bool& have_prev) {
+    bf16* const h = e.d_final_h;
+    const int below = std::max(0, (n - 1) - e.mtp.W_mtp) - 1 - o;  // rows in front of the drafter's window: only its position moves
+    for (int r = 0; r < T;) {
+        int t = std::min(T, below) - r;
+        if (t <= 0) {
+            t = std::min(T - r, std::max(1, e.mtp.scratch_rows));
+            CK(cudaStreamSynchronize(e.st));
+        }
+        e.d_final_h = h + (size_t)r * H;
+        mtp_prefill_chunk(e, ids, o + r, t, n, have_prev);
+        r += t;
+    }
+    e.d_final_h = h;
+    if (T > 0 && T <= below) {  // it kept no hidden state of these rows, and a checkpoint taken here saves the last one with the position
+        CK(cudaMemcpyAsync(e.mtp.h_prev, h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        have_prev = true;
+    }
+}
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
@@ -530,7 +615,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                      (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
     };
-    auto add_ckpt = [&]() {
+    auto add_ckpt = [&](const uint8_t* staged = nullptr) {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
         std::vector<NcxImgSig> c_imgs;
         if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
@@ -549,7 +634,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         NcxCkpt c;
         c.toks.assign(live.begin(), live.begin() + e.pos);
         c.imgs = std::move(c_imgs);
-        ncx_ckpt_save(e, c);
+        ncx_ckpt_save(e, c, staged);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -805,7 +890,75 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+        static const int srv_super = ncx::r3_env("NCX_SERVE_SUPER");
+        static const int srv_ck_step = []() { const char* v = std::getenv("NCX_SERVE_CKPT_STEP"); return v ? std::atoi(v) : 0; }();
+        const bool planned = srv_super > 0 && !has_new_img_tokens;  // a request with new pictures keeps the old loop
+        if (planned && e.pp_on) e.pp_end();  // still on after a reply that ended before its first decode step: that borrow was sized for another read
         const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        if (planned) {
+            const int C = e.pp_on ? e.pp_T : std::max(1, std::min(ppc, e.Tmax));
+            const bool super_ok = e.pp_on && e.pp_lm_on && !e.prof;  // the conditions of prefill_prompt()
+            const NcxReadPlan plan = ncx_plan_read(o, pp_main_end, n, C, super_ok ? std::max(e.pp_T, e.pp_super_T) : 0, srv_super >= 2 || e.r3iq_on(),
+                                                   prefix_cache ? max_ckpts : 0, srv_ck_step);
+            if (plan.passes.front().super)
+                std::fprintf(stderr, "[ncx] serve: read plan: %d tokens in %zu engine calls (chunk %d, first call %d), %zu checkpoints before the end\n",
+                             n - o, plan.passes.size(), C, plan.passes.front().M, plan.ck.size());
+            for (const NcxReadPlan::Pass& ps : plan.passes) {
+                if (ps.super) {
+                    std::vector<int> in;  // checkpoints inside this pass, in rows from its start; the one at its end is taken from the card like any other
+                    for (int p : plan.ck) if (p > o && p < o + ps.M) in.push_back(p - o);
+                    const size_t lb = ncx_ckpt_layer_bytes();
+                    size_t cb = 0;
+                    for (const auto& l : e.L) if (l.mixer == 1) cb += lb;
+                    uint8_t* const snap = in.empty() ? nullptr : ncx_snap_stage(in.size() * cb);
+                    if (snap) e.gdp_tap = [&](int li, int rows) {
+                        const auto it = std::find(in.begin(), in.end(), rows);
+                        if (it == in.end()) return;
+                        uint8_t* b = snap + (size_t)(it - in.begin()) * cb;
+                        for (int i = 0; i < li; ++i) if (e.L[(size_t)i].mixer == 1) b += lb;
+                        const auto& g = e.L[(size_t)li].gdp;
+                        CK(cudaMemcpyAsync(b, g.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+                        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, g.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+                        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, g.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
+                        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, g.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+                    };
+                    e.prefill_super(ids.data() + o, ps.M, /*want_last_logits=*/o + ps.M == n);
+                    e.gdp_tap = nullptr;
+                    CK(cudaStreamSynchronize(e.st));  // prefill_super() only queues the pass: the staged states are read below
+                    e.tier.hits += e.pack.experts.size();  // it counts its uploads (misses) only: the DONE line shows both
+                    for (const auto& g : e.pp_stg_groups) e.tier.hits -= g.gs.size();
+                    const int pos_end = e.pos;
+                    size_t k = 0;
+                    for (int r = 0; r < ps.M; r += C) {  // its chunks once more: the drafter's cells, then the checkpoint taken at that chunk end
+                        const int t = std::min(C, ps.M - r);
+                        if (mtp_live) {
+                            nc_wide_read_rmsnorm(e.d_lm_streams + (size_t)r * R * H, e.readout, e.final_norm, e.d_final_h, t, H, R, EPS, e.st, e.pack.is_gguf, nullptr);
+                            ncx_mtp_rows(e, ids.data(), o + r, t, n, have_prev);
+                        }
+                        if (k < in.size() && in[k] == r + t) {
+                            e.pos = o + r + t;
+                            add_ckpt(snap + k++ * cb);
+                        }
+                    }
+                    e.pos = pos_end;
+                } else {
+                    e.forward(ids.data() + o, ps.M);
+                    if (mtp_live) ncx_mtp_rows(e, ids.data(), o, ps.M, n, have_prev);
+                    if (o + ps.M == n) e.logits(ps.M - 1, 1);
+                }
+                CK(cudaStreamSynchronize(e.st));  // the next call refills the pinned token rows of this one; the times below and STOP are about finished work
+                o += ps.M;
+                if (o < n && std::find(plan.ck.begin(), plan.ck.end(), o) != plan.ck.end()) add_ckpt();
+                const double nw = now_s();
+                if (nw - last_pp > 0.25 || o == n) {
+                    std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+                    std::fflush(stdout);
+                    last_pp = nw;
+                }
+                if (stop_req()) { add_ckpt(); stopped = true; break; }  // a pass can be long: the same prompt sent again goes on from here
+            }
+        }
+        if (!planned)
         while (o < n) {
             const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
             e.forward(ids.data() + o, T);

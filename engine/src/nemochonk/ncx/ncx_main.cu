@@ -18,11 +18,17 @@
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
+#if defined(STRATA_USE_HIP)
+#include "ncx_r3_copy.hpp"
+#endif
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
+#if defined(STRATA_USE_HIP)
+#include "ncx_r3_flow.hpp"
+#endif
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -426,6 +432,96 @@ private:
     bool stopping = false;
 };
 
+#if defined(STRATA_USE_HIP)
+// NCX_R3_RELAY=0 turns it off. With CPU experts, an expert that keeps missing is computed on the CPU and also sent to the card for the next tokens. When its home is
+// pageable RAM the slab goes through pinned memory first, 0.2 ms of memcpy on the thread that feeds the card. Here a helper thread makes that copy. Which experts go, their
+// slots and the token that first uses them do not change: forward() sends the last slab before it returns.
+class PromoRelay {
+public:
+    struct Item {
+        const uint8_t* src = nullptr;
+        uint8_t* pinned = nullptr;
+        size_t bytes = 0;
+        int slot = 0, layer = 0;
+        cudaEvent_t sent = nullptr;      // recorded behind the copy to the card
+        bool used = false;
+        std::atomic<bool> ready{false};  // set by the helper: `pinned` holds the slab
+    };
+    ~PromoRelay() {
+        if (!helper.joinable()) return;
+        { std::lock_guard<std::mutex> lock(mu); stopping = true; }
+        cv.notify_one();
+        helper.join();
+    }
+    // Starts the copy of a slab to pinned memory. false = the caller fetches it as usual.
+    bool start(const uint8_t* src, size_t bytes, int slot, int layer, size_t slot_bytes) {
+        if (!usable || count == N || bytes > slot_bytes || !open(slot_bytes)) return false;
+        Item& it = items[(head + count) % N];
+        if (it.used && cudaEventSynchronize(it.sent) != cudaSuccess) return false;  // N promotions ago: over long since
+        it.src = src;
+        it.bytes = bytes;
+        it.slot = slot;
+        it.layer = layer;
+        it.ready.store(false, std::memory_order_relaxed);
+        ++count;
+        { std::lock_guard<std::mutex> lock(mu); ++queued; }
+        cv.notify_one();
+        return true;
+    }
+    // Gives the slabs that are ready to `to_card`, oldest first. `all`: waits for the others too.
+    template <class F>
+    void send(bool all, F&& to_card) {
+        for (; count > 0; head = (head + 1) % N, --count) {
+            Item& it = items[head];
+            while (!it.ready.load(std::memory_order_acquire)) {
+                if (!all) return;
+                std::this_thread::yield();
+            }
+            to_card(it);
+        }
+    }
+private:
+    static constexpr int N = 6;
+    bool open(size_t slot_bytes) {
+        if (helper.joinable()) return true;
+        usable = false;
+        uint8_t* mem = nullptr;
+        bool ok = cudaMallocHost(&mem, N * slot_bytes) == cudaSuccess;
+        for (int i = 0; ok && i < N; ++i) {
+            items[i].pinned = mem + (size_t)i * slot_bytes;
+            ok = cudaEventCreateWithFlags(&items[i].sent, cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (!ok) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[ncx] NCX_R3_RELAY: no pinned memory, off\n");
+            return false;
+        }
+        helper = std::thread([this] { run(); });
+        return usable = true;
+    }
+    void run() {
+        for (int i = 0;; i = (i + 1) % N) {  // start() fills the items in this order
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [&] { return stopping || queued > 0; });
+                if (queued == 0) return;
+                --queued;
+            }
+            std::memcpy(items[i].pinned, items[i].src, items[i].bytes);
+            items[i].ready.store(true, std::memory_order_release);
+        }
+    }
+    bool usable = ncx::r3_env("NCX_R3_RELAY") != 0;
+    Item items[N];
+    int head = 0, count = 0;  // started and not sent yet: items[head], items[head + 1], ...
+    std::thread helper;
+    std::mutex mu;
+    std::condition_variable cv;
+    int queued = 0;
+    bool stopping = false;
+};
+#endif
+
 static bool parse_kv_type_str(const char* v, NcKvType& out) {
     if (!v || !*v) return false;
     if (std::strcmp(v, "bf16") == 0 || std::strcmp(v, "BF16") == 0) { out = NcKvType::BF16; return true; }
@@ -551,6 +647,10 @@ struct Engine {
     bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
 #endif
     bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
+#if defined(STRATA_USE_HIP)
+    ncx::R3Copy slabs;
+    void flush_slabs();
+#endif
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -642,8 +742,36 @@ struct Engine {
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
+    // serve: prefill_super() calls it right behind GDP layer `li` once the first `rows` rows of the super-batch have gone through it, so that a copy of its recurrent state at that
+    // position can be queued (prefix checkpoints inside a super-batch, ncx_serve.inc). Empty everywhere else.
+    std::function<void(int li, int rows)> gdp_tap;
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
+#if defined(STRATA_USE_HIP)
+    ncx::R3Flow flow;
+    // Routed experts of the GGUF IQ* files in super-batches on RDNA3 (kernels: ncx_r3_iq.cuh, these functions: ncx_r3_iq.inc)
+    static constexpr int R3IQ_MIN = 1024;  // tokens of a super-batch: below, converting the 512 experts of a layer costs more than it saves
+    struct R3Iq {
+        struct Sub { int first, n, stg; bool starts, ends; };  // experts [first, first + n) of the list of the layer. stg: the staging group that brings them, -1 = resident; first and last sub-group of it
+        std::vector<std::vector<Sub>> subs;                    // per MoE layer
+        int group = 0;                                         // experts converted at a time, 0 = path not used
+        ncx::ExpDesc* list = nullptr;                          // [MoE layers][NEXP] in the order of the sub-groups
+        int32_t* place = nullptr;                              // [MoE layers][NEXP] sub-group << 8 | position
+        int32_t* order = nullptr;                              // what k_r3q_lists writes
+        int4* items = nullptr;
+        int2 *ranges = nullptr, *h_ranges = nullptr;           // h_ranges: pinned, h_chunks chunks
+        size_t h_chunks = 0;
+        cudaEvent_t listed = nullptr;
+    } r3iq;
+    size_t r3iq_bytes(int T, int super_T) const;
+    void r3iq_begin(int T, int super_T, const std::vector<ncx::ExpDesc>& resident);
+    template <class Issue, class Mixer>
+    bool r3iq_layer(int m, int M_tot, bool mixer_late, const int& next_stg, Issue&& issue_stg, Mixer&& mixer_all);
+    bool r3iq_on() const { return r3iq.group > 0; }
+#else
+    size_t r3iq_bytes(int, int) const { return 0; }
+    bool r3iq_on() const { return false; }
+#endif
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
     double mtp_gib_plan = 0;     // DMTP-5 block weights + its caches (sp-draft): counted in the plan so the pool leaves room for --dmtp5
@@ -721,6 +849,10 @@ struct Engine {
     std::vector<char> promo_pending;
     std::vector<uint64_t> slot_promo_gen;
     uint64_t promo_gen = 1;
+#if defined(STRATA_USE_HIP)
+    PromoRelay relay;  // destroyed before tier
+    void send_promos(bool all);
+#endif
     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
@@ -1094,6 +1226,7 @@ struct Engine {
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+        if (M > 8 && ncx::launch_gate_gemm_f32(x, w, y, M, N, K, st)) return;  // M <= 8: decode rows stay on the row-invariant GEMV
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
     }
 
@@ -1462,7 +1595,7 @@ struct Engine {
                               split * ATT_HEADS * ATT_HD * 4 + split * ATT_HEADS * 2 * 4;
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
         if (acfg.gdp_wy) sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
-        sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
+        sc += (double)ncx::dsa_score_elems((size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx, (size_t)max_ctx) * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
         sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
@@ -1914,7 +2047,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
-    idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
+    idx_scores_elems = ncx::dsa_score_elems((size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx, (size_t)max_ctx);
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
@@ -3308,14 +3441,14 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
         int cand = std::min(n_tokens, default_cap);
         while (cand > T) {
-            const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
+            const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096 + r3iq_bytes(T, cand);
             if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
             cand = std::max(T, ((cand / T) - 1) * T);
         }
     }
     const bool use_multi = (super_T > T);
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
-    const size_t need = row_need + extra + tab_need + lm_need;
+    const size_t need = row_need + extra + tab_need + lm_need + r3iq_bytes(T, super_T);
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
@@ -3411,6 +3544,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         d_lm_ids = d_topk_ids;
         d_lm_wts = d_topk_wts;
     }
+#if defined(STRATA_USE_HIP)
+    r3iq_begin(T, super_T, h_res);
+#endif
     dmode = 0;
     pp_arena_lo = start + extra;
     pp_arena_hi = start + extra + arena_used;
@@ -3467,6 +3603,9 @@ void Engine::pp_end() {
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
     pp_stg_groups.clear();
+#if defined(STRATA_USE_HIP)
+    r3iq.group = 0;
+#endif
     pp_on = false;
     pp_lm_on = false;
     pp_super_T = 0;
@@ -3522,7 +3661,12 @@ bool Engine::ensure_stage() {
     if (tier.stage_unavailable) return false;
     uint8_t* stage = nullptr;
     const size_t bytes = (size_t)Tier::NSTAGE * tier.slot_bytes;
+#if defined(STRATA_USE_HIP)
+    // NCX_R3_COPY: a kernel reads the ring in place
+    cudaError_t rc = slabs.usable ? cudaHostAlloc((void**)&stage, bytes, cudaHostAllocMapped) : cudaMallocHost(&stage, bytes);
+#else
     cudaError_t rc = cudaMallocHost(&stage, bytes);
+#endif
     if (rc != cudaSuccess) {
         if (stage) (void)cudaFreeHost(stage);
         (void)cudaGetLastError();
@@ -3593,6 +3737,10 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
     }
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_r3_iq.inc"
+#endif
+
 void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     const int C = pp_T;
     const int S = (M_tot + C - 1) / C;
@@ -3619,7 +3767,11 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
         const int h = grp.half;
         if (gi >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
-        if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+        if (!nocopy) {
+            const bool pinned = std::all_of(grp.gs.begin(), grp.gs.end(), [&](int g) { return source_home(g) == HOME_PINNED; });
+            if (pinned || !pp_readahead) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+            else fetch_prefill_readahead(grp.gs.data(), (int)grp.gs.size(), /*base_g=*/0, grp.slots.front());  // slabs outside pinned RAM: several host readers, as in forward() (the slots of a group are consecutive)
+        }
         for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
         tier.misses += grp.gs.size();
         tier.scratch_fetch += grp.gs.size();
@@ -3640,7 +3792,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 d_streams = d_lm_streams + (size_t)off * R * H;
                 if (l.mixer) {
                     nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-                    if (l.mixer == 1) run_gdp(l, Tc, true);
+                    if (l.mixer == 1) { run_gdp(l, Tc, true); if (gdp_tap) gdp_tap(li, off + Tc); }
                     else run_dsa(l.dsa, pos + off, Tc, true);
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
                 }
@@ -3653,23 +3805,33 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             }
             continue;
         }
-        // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
+        // MoE layer: B1 = router + down for all S chunks (they read the streams before the mixer writes them), then the mixer of all S chunks in exact sequential order.
+        // The experts of the layer do not depend on its mixer: it runs after the second staging group. Group g0 + 2 cannot start its copy before the end of group g0 (two halves):
+        // with only group g0 + 1 to compute meanwhile, the card would wait for the copy (super-batches of 2 to 6 chunks). NCX_R3_ORDER=0: the mixer first, as Strata does.
+        static const bool mixer_late = ncx::r3_env("NCX_R3_ORDER") != 0;
         for (int c = 0; c < S; ++c) {
             const int off = c * C;
             const int Tc = std::min(C, M_tot - off);
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            if (Tc <= 8 || !ncx::launch_gate_gemm_f32(d_shortcut, l.gate, d_router, Tc, NEXP, H, st)) nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
-            if (l.mixer) {
+        }
+        auto mixer_all = [&]() {
+            for (int c = 0; c < S && l.mixer; ++c) {
+                const int off = c * C;
+                const int Tc = std::min(C, M_tot - off);
+                d_streams = d_lm_streams + (size_t)off * R * H;
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-                if (l.mixer == 1) run_gdp(l, Tc, true);
+                if (l.mixer == 1) { run_gdp(l, Tc, true); if (gdp_tap) gdp_tap(li, off + Tc); }
                 else run_dsa(l.dsa, pos + off, Tc, true);
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
             }
-        }
+        };
+        if (!mixer_late) mixer_all();
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
+        auto experts_all = [&]() {
 #if defined(STRATA_USE_HIP)
         if (pack.is_gguf) {
             const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
@@ -3677,12 +3839,14 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         }
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+        int n_res = NEXP;  // resident experts: all but those of the staging groups of the layer
+        for (int gi = pp_layer_g0[(size_t)l.moe_slot], e = gi + pp_layer_gn[(size_t)l.moe_slot]; gi < e; ++gi) n_res -= (int)pp_stg_groups[(size_t)gi].gs.size();
         for (int c = 0; c < S; ++c) {
             const int off = c * C;
             const int Tc = std::min(C, M_tot - off);
             ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
             ncx::set_expert_rows(Tc);
-            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st, std::max(1, n_res));
             ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                              Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
         }
@@ -3701,13 +3865,20 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                 const int Tc = std::min(C, M_tot - off);
                 ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
                 ncx::set_expert_rows(Tc);
-                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st, (int)pp_stg_groups[(size_t)gi].gs.size());
                 ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                  Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
             }
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
+            if (mixer_late && gi == g0 + 1) mixer_all();  // after issue_stg(): on Windows its copy waits for all that precedes the marker it has just put in st
         }
+        if (mixer_late && gn < 2) mixer_all();
+        };
+#if defined(STRATA_USE_HIP)
+        if (!r3iq_layer(l.moe_slot, M_tot, mixer_late, next_stg, issue_stg, mixer_all))
+#endif
+            experts_all();
         // B3 = up projection + shared expert + wide write for all S chunks
         for (int c = 0; c < S; ++c) {
             const int off = c * C;
@@ -3731,7 +3902,11 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
     }
     pos += M_tot;
     if (n_stg > 0) pp_super_had_prev = true;
-    CK(cudaGetLastError());
+    cudaError_t err = cudaGetLastError();
+#if defined(STRATA_USE_HIP)
+    if (err == cudaErrorInvalidValue) err = cudaSuccess;  // the tolerance of forward(): hipBLASLt leaves it behind when it probes solutions it does not ship for the card
+#endif
+    CK(err);
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
@@ -3752,14 +3927,44 @@ void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_la
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// Launches the copies fetch_expert() has noted. Declined once = these slabs and all later ones take the copy engine.
+void Engine::flush_slabs() {
+    if (slabs.todo.empty()) return;
+    if (!ncx::launch_slab_copies(slabs.todo.data(), (int)slabs.todo.size(), st)) {
+        std::fprintf(stderr, "[ncx] NCX_R3_COPY: kernel copy declined, back to the copy engine\n");
+        slabs.on = slabs.usable = false;
+        for (const ncx::SlabCopy& c : slabs.todo) CK(cudaMemcpyAsync(c.dst, c.h_src, c.bytes, cudaMemcpyHostToDevice, stc));
+    }
+    for (const ncx::SlabCopy& c : slabs.todo) {
+        if (c.stage < 0) continue;
+        CK(cudaEventRecord(tier.stage_ev[c.stage], slabs.on ? st : stc));
+        tier.stage_used[c.stage] = true;
+    }
+    slabs.todo.clear();
+    if (slabs.on) CK(cudaEventRecord(ev_copy, st));  // submits the kernel; phase 2 then waits for an event of its own stream, which is no wait
+}
+#endif
+
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     pp_note_stg_slot(slot);
     const ncx::Expert& x = pack.experts[(size_t)g];
     const TierHome home = source_home(g);
+#if defined(STRATA_USE_HIP)
+    // The expert that leaves this slot may have been promoted by the token before: its slab can still be on its way, on the copy stream.
+    if (cs != stc && tier.slot_g[(size_t)slot] >= 0) {
+        const size_t old = (size_t)(tier.slot_g[(size_t)slot] / NEXP);
+        if (old < promo_pending.size() && promo_pending[old]) CK(cudaStreamWaitEvent(cs, ev_promo[old], 0));
+    }
+#endif
     if (home == HOME_PINNED) {
         // Pinned homes keep the original direct asynchronous H2D path.
         const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
+#if defined(STRATA_USE_HIP)
+        if (slabs.on) slabs.todo.push_back({tier.d_pin_dev + tier.pin_off[(size_t)g], tier.d_pool + tier.slot_off[(size_t)slot], x.bytes, src, -1});
+        else
+#endif
         CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice, cs));
         tier.fetch_bytes += x.bytes;
         return;
@@ -3780,12 +3985,28 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
         tier.fetch_bytes += x.bytes;
         return;
     }
+#if defined(STRATA_USE_HIP)
+    if (slabs.on) flush_slabs();  // the card copies what is ready while the CPU fills the next staging slot
+#endif
     const int si = tier.stage_cur;
     tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
     if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));  // the previous H2D must finish before this pinned slot is overwritten
     uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
     if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g], x.bytes);
     else if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
+#if defined(STRATA_USE_HIP)
+    void* dev = nullptr;
+    if (slabs.on && cudaHostGetDevicePointer(&dev, hb, 0) != cudaSuccess) {  // `todo` is empty: flush_slabs() has just run
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "[ncx] NCX_R3_COPY: the staging ring is not mapped, back to the copy engine\n");
+        slabs.on = slabs.usable = false;
+    }
+    if (slabs.on) {
+        slabs.todo.push_back({static_cast<const uint8_t*>(dev), tier.d_pool + tier.slot_off[(size_t)slot], x.bytes, hb, si});
+        tier.fetch_bytes += x.bytes;
+        return;
+    }
+#endif
     CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)slot], hb, x.bytes, cudaMemcpyHostToDevice, cs));
     CK(cudaEventRecord(tier.stage_ev[si], cs));
     tier.stage_used[si] = true;
@@ -3943,20 +4164,40 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
             tier.res[(size_t)gv] = -1;
             tab_dirty[(size_t)(gv / NEXP)] = 1;
         }
-        fetch_expert(g, s, stc);
+#if defined(STRATA_USE_HIP)
+        if (source_home(g) == HOME_PAGEABLE && relay.start(tier.h_pageable.data() + tier.pageable_off[(size_t)g], bytes_g, s, l.moe_slot, tier.slot_bytes)) {
+            tier.fetch_bytes += bytes_g;  // send_promos() does the rest, this token does not use the slot
+        } else
+#endif
+        {
+            fetch_expert(g, s, stc);
+            did_promo = true;
+        }
         tier.res[(size_t)g] = s;
         tier.slot_g[(size_t)s] = g;
         tier.last[(size_t)s] = tier.clock++;
         tier.miss_heat[(size_t)g] = 0;
         tab_dirty[(size_t)l.moe_slot] = 1;
         ++admitted;
-        did_promo = true;
     }
     if (did_promo) {
         CK(cudaEventRecord(ev_promo[(size_t)l.moe_slot], stc));
         promo_pending[(size_t)l.moe_slot] = 1;
     }
 }
+
+#if defined(STRATA_USE_HIP)
+// Copies to the card the promoted slabs the helper thread has brought to pinned memory. The next token waits for them on ev_promo, as for every promotion.
+void Engine::send_promos(bool all) {
+    relay.send(all, [&](PromoRelay::Item& it) {
+        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)it.slot], it.pinned, it.bytes, cudaMemcpyHostToDevice, stc));
+        CK(cudaEventRecord(it.sent, stc));
+        it.used = true;
+        CK(cudaEventRecord(ev_promo[(size_t)it.layer], stc));
+        promo_pending[(size_t)it.layer] = 1;
+    });
+}
+#endif
 
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T) {
@@ -3989,8 +4230,13 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
-    CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+#if defined(STRATA_USE_HIP)
+    if (!flow.table(experts, tab, pairs, npairs, d_tab, d_pairs, st))
+#endif
+    {
+        CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
+    }
 #if defined(STRATA_USE_HIP)
     if (pack.is_gguf) {
         const auto& dm = h_tab_meta[(size_t)base_g];
@@ -3999,6 +4245,9 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 #endif
     ncx::set_expert_rows(T);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+#if defined(STRATA_USE_HIP)
+    flow.submit(st);
+#endif
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
@@ -4028,6 +4277,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             }
         }
         ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+#if defined(STRATA_USE_HIP)
+        send_promos(false);  // behind all that this token waits for
+#endif
         pp.active = false;
         return;
     }
@@ -4035,17 +4287,23 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
     const double ht_a = prof ? now_s() : 0;
+    auto copy_ids = [&]() {
+        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+    };
     if (phase != 3 && phase != 5) {
+        // A slab promoted by the token before may still be on its way to the card: a prompt that follows this token at once reads it as well as the next token does.
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
             CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
             promo_pending[(size_t)l.moe_slot] = 0;
         }
-        if (decode_like) {
-            tab_flush(l.moe_slot);
-        }
+        if (decode_like) tab_flush(l.moe_slot);
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
-        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+#if defined(STRATA_USE_HIP)
+        flow.on = phase == 1 && T == 1 && !peer && !pp.early && taps_dir.empty() && !sub_cb && flow.begin(d_topk_ids, TOPK, d_latent, use_cpu ? LAT : 0, st);
+        if (!flow.on)
+#endif
+        copy_ids();
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
@@ -4064,6 +4322,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             return;
         }
         CK(cudaEventSynchronize(ev_ids));
+#if defined(STRATA_USE_HIP)
+    } else if (flow.on) {
+        if (!flow.wait(h_ids, P, h_lat.data(), use_cpu ? LAT : 0, ev_ids, st)) {
+            copy_ids();
+            CK(cudaStreamSynchronize(st));
+        }
+#endif
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }
@@ -4222,6 +4487,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         pp.grp.clear();
         pp.tmp_scratch.clear();
+#if defined(STRATA_USE_HIP)
+        // no kernel copy beside CPU experts: their promotions write the pool from stc, and a slot promoted by one token may be a victim of the next
+        slabs.on = slabs.usable && T == 1 && !cpool && !peer && (tier.h_pin == nullptr || tier.d_pin_dev != nullptr);
+        if (slabs.on) std::stable_partition(missing.begin(), missing.end(), [&](int e) { return source_home(base_g + e) == HOME_PINNED; });  // the slabs that need no staging leave first
+#endif
         for (int e : missing) {
             const int g = base_g + e;
             const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
@@ -4271,6 +4541,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.misses;
             pp.grp.push_back(e);
         }
+#if defined(STRATA_USE_HIP)
+        flush_slabs();
+        const bool by_kernel = slabs.on;
+        slabs.on = false;
+        if (!by_kernel)
+#endif
         if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
         if (async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, protect);
@@ -4585,7 +4861,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         if (idx_scores_elems > 0 && p0 + T > 0) {
             const size_t fit = idx_scores_elems / (size_t)(p0 + T);
             dyn_tile = std::max(base_tile, (int)std::min<size_t>((size_t)T, fit));
-            if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
+            if (dyn_tile > base_tile) dyn_tile = std::max(base_tile, ncx::dsa_score_rows(dyn_tile));
         }
         static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
         const int smv = nc_device_sm_version(0);
@@ -5032,6 +5308,9 @@ void Engine::forward(const int* ids, int T) {
     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
     pmark("lastnorm");
     pflush();
+#if defined(STRATA_USE_HIP)
+    send_promos(true);
+#endif
     pos += T;
     if (tl_on && T == 1 && !tl_ev.empty()) {
         CK(cudaStreamSynchronize(st));
@@ -5215,6 +5494,7 @@ static int ncx_vmmtest() {
 #endif
 
 #include "ncx_pptest.inc"
+#include "ncx_r3_test.inc"
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
@@ -5253,6 +5533,7 @@ int main(int argc, char** argv) {
     if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
+    if (cmd == "hiptest") return cmd_hiptest(argc, argv);  // RDNA3 prefill kernels: shipped against new, random data (no model)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;

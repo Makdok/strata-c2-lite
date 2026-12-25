@@ -6,6 +6,8 @@
 #include "../nc_pdl.cuh"
 #if !defined(STRATA_USE_HIP)
 #include <cooperative_groups.h>
+#else
+#include "ncx_r3_common.cuh"
 #endif
 
 #include <algorithm>
@@ -699,6 +701,7 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
+#include "ncx_r3_iq.cuh"
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
@@ -789,7 +792,7 @@ __global__ void k_expert_iq_w2(const ExpDesc* __restrict__ tab, const int* __res
 
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
-                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
+                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st, int n_present) {
     if (np <= 0) return;
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
@@ -816,7 +819,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         return;
     }
     if (!g_grouped_dp4a && launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
-    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, n_present)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
 #if defined(STRATA_USE_HIP)
@@ -1348,6 +1351,11 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }
+}  // namespace ncx
+#if defined(STRATA_USE_HIP)
+#include "ncx_r3_copy.cuh"
+#endif
+namespace ncx {
 
 // kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
 __global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
@@ -1567,9 +1575,14 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
+#if defined(STRATA_USE_HIP)
+#include "ncx_r3_gate.cuh"
+#include "ncx_r3_flow.cuh"
+#endif
 
 namespace ncx {
 
+R3Switch r3_switch;
 bool reserve_gdp_halo(int T) { return gdppp::reserve_gdp_halo(T); }
 
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
@@ -2030,6 +2043,18 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
+
+#if defined(STRATA_USE_HIP)
+int dsa_score_rows(int rows) { return r3dsa::score_rows(rows); }
+size_t dsa_score_elems(size_t elems, size_t max_ctx) { return r3dsa::score_elems(elems, max_ctx); }
+bool launch_gate_gemm_f32(const __nv_bfloat16* x, const __nv_bfloat16* w, float* y, int M, int N, int K, cudaStream_t st) {
+    return r3gate::launch_gemm_f32(x, w, y, M, N, K, st);
+}
+#else
+int dsa_score_rows(int rows) { return rows >= 32 ? rows & ~31 : rows; }
+size_t dsa_score_elems(size_t elems, size_t) { return elems; }
+bool launch_gate_gemm_f32(const __nv_bfloat16*, const __nv_bfloat16*, float*, int, int, int, cudaStream_t) { return false; }
+#endif
 
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,

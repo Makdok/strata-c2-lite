@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "ncx_r3.hpp"
+
 namespace ncx {
 
 struct ExpDesc {
@@ -42,8 +44,9 @@ void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 /
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
+// n_present: how many experts have a slab in tab, when the caller knows it (0 = unknown). It bounds the grids of the grouped path of gfx11 and gfx12; the result does not depend on it.
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
-                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
+                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st, int n_present = 0);
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
 void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                  float* z_acc, bool first_group, cudaStream_t st);
@@ -136,6 +139,9 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
+int dsa_score_rows(int rows);                           // query rows to score at once when the score buffer holds `rows` of them
+size_t dsa_score_elems(size_t elems, size_t max_ctx);   // floats of the score buffer, given the shipped size
+bool launch_gate_gemm_f32(const __nv_bfloat16* x, const __nv_bfloat16* w, float* y, int M, int N, int K, cudaStream_t st);  // false = use nc_bf16_linear_f32()
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
@@ -237,6 +243,19 @@ void set_gguf_iq_experts(bool on);
 void set_gguf_iq_layer_codes(int c1, int c2);
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
+// Routed experts of the IQ* files in super-batches, RDNA3 only (ncx_r3_iq.cuh). Order of the calls: ncx_r3_iq.inc
+constexpr int R3Q_SUBS = 128;                                // sub-groups of experts in a layer, at most
+constexpr size_t R3Q_EXPERT = 2 * (size_t)12288 * 144;       // bytes of a converted expert
+constexpr int R3Q_ZQ = 1792;                                 // bytes of the INT8 latents of a token
+constexpr int r3q_items(int np) { return 512 + np / 64; }    // items of a chunk of np pairs, at most: ceil(n / 64) for the n pairs of an expert
+bool r3q_on();                                               // an RDNA3 card, and NCX_R3_IQ is not 0
+bool r3q_known(int code);                                    // IQ1_S to IQ3_S
+void launch_r3q_lists(const int32_t* ids, const int32_t* place, int np_chunk, int np_all, int nsub, int32_t* order, int4* items, int2* ranges, cudaStream_t st);
+void launch_r3q_latents(const __nv_bfloat16* z, int T, int8_t* zq, cudaStream_t st);
+void launch_r3q_convert(const ExpDesc* list, int n, int c1, int c2, uint8_t* conv, cudaStream_t st);
+void launch_r3q_pairs(const uint8_t* conv, int c1, int c2, const int4* items, const int2* ranges, const int32_t* order, const int8_t* zq, int K10, float clamp_scale,
+                      int8_t* aq, float* asc, float* y, cudaStream_t st);  // ranges: the three of the sub-group, in host memory
+void launch_r3q_combine(const int32_t* place, int sub, const int32_t* ids, const float* y, const float* wts, int T, float* z_acc, cudaStream_t st);
 #else
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st);
