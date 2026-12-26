@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 
 namespace ncx {
@@ -101,6 +102,19 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
     const int l  = lane & 3;
     float v[8];
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16(iq_rd16(sb));
+            const uint16_t hw = iq_rd16(sb + 34 + ib * 2);
+            const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+            const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+            const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                 (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+            const uint2 gv = iq_load_iq1s_u2(idx);
+            const uint32_t mw[2] = {gv.x, gv.y};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = dl * (static_cast<float>(static_cast<int8_t>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu)) + delta);
+            break;
+        }
         case DC_IQ1_M: {
             const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
             const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
@@ -233,6 +247,12 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+        case DC_Q2_K:
+        case DC_Q5_K:
+        case DC_Q6_K:
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = iq_sb_dec_dev(code, sb, lane * 8 + k);
+            break;
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
@@ -2091,6 +2111,54 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
         return;
     }
     k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
+}
+
+// The rows of a pass filtered in two launches, for one wait of the host: the largest logit of each part of a row, then its candidates, their count and its maximum. Same candidates as
+// launch_filter_logits() without top_k. The maximum never takes a NaN and keeps an infinity, as nc_argmax_f32 does: the host must see it.
+__global__ void __launch_bounds__(256) k_rows_max(const float* __restrict__ logits, int vocab, float* __restrict__ part, LogitRow* __restrict__ out) {
+    __shared__ float s_max[8];
+    const int r = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* row = logits + (size_t)r * vocab;
+    float mx = -FLT_MAX;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += LOGIT_PARTS * 256) {
+        const float v = row[i];
+        if (v > mx) mx = v;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    if (lane == 0) s_max[warp] = mx;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_max[w]);
+    part[r * LOGIT_PARTS + blockIdx.x] = mx;
+    if (blockIdx.x == 0) out[r].n = 0;
+}
+
+__global__ void __launch_bounds__(256) k_rows_filter(const float* __restrict__ logits, int vocab, const float* __restrict__ part, float offset, LogitRow* __restrict__ out,
+                                                     LogitCand* __restrict__ cand, int max_out) {
+    const int r = blockIdx.y;
+    const float* row = logits + (size_t)r * vocab;
+    float mx = part[r * LOGIT_PARTS + (threadIdx.x & 31)];
+    static_assert(LOGIT_PARTS == 32, "one part per lane");
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    if (blockIdx.x == 0 && threadIdx.x == 0) out[r].max = mx;
+    const float thr = mx + offset;
+    const int stride = gridDim.x * 256;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += stride) {
+        const float v = row[i];
+        if (!(isfinite(v) && v >= thr)) continue;
+        const int at = atomicAdd(&out[r].n, 1);
+        if (at < max_out) {
+            cand[(size_t)r * max_out + at].id = i;
+            cand[(size_t)r * max_out + at].val = v;
+        }
+    }
+}
+
+void launch_filter_rows(const float* logits, int rows, int vocab, float offset, float* d_part, LogitRow* d_row, LogitCand* d_out, int max_out, cudaStream_t st) {
+    k_rows_max<<<dim3(LOGIT_PARTS, rows), 256, 0, st>>>(logits, vocab, d_part, d_row);
+    k_rows_filter<<<dim3(128, rows), 256, 0, st>>>(logits, vocab, d_part, offset, d_row, d_out, max_out);
 }
 
 // ------------------------------------------------------------------------------------------------

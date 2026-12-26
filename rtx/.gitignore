@@ -1,0 +1,8 @@
+# made on the user's PC by setup.ps1, start.ps1, test.ps1, build.ps1 and package.ps1
+/.venv/
+/data/
+/engine/
+/models/
+/build/
+/dist/
+__pycache__/

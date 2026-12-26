@@ -423,6 +423,8 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
     Layer& l = m.l;
     Dsa& d = l.dsa;
     const int cap = std::max(1, m.scratch_rows);
+    const bool img = e.img_active;
+    e.img_active = false;  // the rows of a picture are for the model, which may not have read them all yet: these cells see the placeholder token
     for (int off = 0; off < N; off += cap) {
         const int n = std::min(cap, N - off);
         e.embed_rows(tok + off, n);
@@ -445,6 +447,7 @@ static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bo
             m.anchor_ready = true;
         }
     }
+    e.img_active = img;
     if (!save_last_anchor) m.anchor_ready = false;
 }
 
@@ -477,10 +480,9 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
         m.mpos = c_end;
         m.mpos_lo = std::max(m.mpos_lo, c_end);
     }
-    if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-        have_prev = true;
-    }
+    // after every chunk: a checkpoint may be taken at its end, and the read that starts again from there begins with the cell of this row
+    CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    have_prev = true;
 }
 
 // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
@@ -523,7 +525,8 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        const double step_ms = 1e3 * (now_s() - ts);
+        if (step_ms < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_ms;  // the first step of a depth also captures its graph (50 to 100 ms): counted, it would stop the longer drafts for good
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
@@ -534,7 +537,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
+// sampler(r) draws the token after row r; row_filter(n), called before it, prepares the n rows of the pass at once.
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr,
+                       const std::function<void(int)>& row_filter = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -548,8 +553,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const double td0 = now_s();
     Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
-    if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
-    if (!calibrating && budget > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+    const bool can_draft = !calibrating && budget > 1 && S.cfg.max_t > 1;
+    if (can_draft) c_pred = S.cand_pred(plain_rate);
+    if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
@@ -567,7 +573,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c_look.toks;
         src = c_look.src;
         bin = c_look.bin;
-    } else if (have_mtp && !calibrating && budget > 1) {
+    } else if (have_mtp && can_draft) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
@@ -576,7 +582,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+            const bool timed = dt < 15.0;  // more: a graph was captured on the way, that is not the time of a draft
+            if (timed) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
@@ -633,6 +640,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 chain.assign(ch.begin(), ch.begin() + k_best);
                 src = 2;
                 S.last_mtp_len = std::min(k_best, mtp_len);
+            } else if (timed) {
+                S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * c1 / (c1 + dt);  // the time of a draft nothing came of counts too
             }
         }
     } else if (c_look.src >= 0) {
@@ -661,6 +670,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
+        if (sampler && row_filter) row_filter(1);
         am[0] = sampler ? sampler(0) : e.argmax_row0();
     } else {
         e.record_hist = true;
@@ -668,10 +678,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.record_hist = false;
         e.logits(0, K + 1);
         if (sampler) {
+            if (row_filter) row_filter(K + 1);
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
             for (int r = 0; r <= K; ++r) {
                 am[r] = sampler(r);
+                if (!e.logits_finite()) break;  // the caller ends the answer; the rows after this one may be right
                 if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
                     ++n_acc;
                 } else {
@@ -684,6 +696,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
             for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+            for (int r = 0; r <= n_acc; ++r) { e.h_amax = e.h_amax_rows[r]; if (!e.logits_finite()) break; }  // only the rows a token comes from: a refused draft may give anything
         }
     }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);

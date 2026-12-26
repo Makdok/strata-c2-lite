@@ -1,0 +1,22 @@
+name: Report from another PC
+description: Speed, a crash, or anything that did not work. Good or bad, it helps.
+body:
+  - type: textarea
+    id: pc
+    attributes:
+      label: Your PC
+      description: Card and its memory, driver, processor, RAM, system. The tests (rtx\test.ps1, amd/test.sh) print this line.
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The report of the test, or what you did, what you expected and what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, if something failed
+      description: For NVIDIA, the last lines of rtx\data\engine.log and rtx\data\server.log. For AMD, the files in amd/results-<time>/. Read them before you paste them, they contain folder names of your PC.

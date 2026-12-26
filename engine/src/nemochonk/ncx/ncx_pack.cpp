@@ -1,4 +1,5 @@
 #include "ncx_pack.hpp"
+#include "ncx_gguf_prior.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -154,6 +155,7 @@ int code_from_name(const std::string& n) {
     if (n == "I16") return C_I16;
     if (n == "U16") return C_U16;
     if (n == "U8") return C_U8;
+    if (n == "IQ1_S") return C_IQ1_S;
     if (n == "IQ1_M") return C_IQ1_M;
     if (n == "IQ2_XXS") return C_IQ2_XXS;
     if (n == "IQ2_XS") return C_IQ2_XS;
@@ -163,6 +165,11 @@ int code_from_name(const std::string& n) {
     if (n == "IQ4_XS") return C_IQ4_XS;
     if (n == "Q4_K") return C_Q4_K;
     if (n == "Q8_0") return C_Q8_0;
+#if !defined(STRATA_USE_HIP)
+    if (n == "Q2_K") return C_Q2_K;
+    if (n == "Q5_K") return C_Q5_K;
+    if (n == "Q6_K") return C_Q6_K;
+#endif
     return 0;
 }
 
@@ -179,6 +186,7 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_BF16: case C_I16: case C_U16: return n * 2;
         case C_F32: case C_I32: return n * 4;
         case C_U8: return n;
+        case C_IQ1_S:   return n / 256 * 50;
         case C_IQ1_M:   return n / 256 * 56;
         case C_IQ2_XXS: return n / 256 * 66;
         case C_IQ2_XS:  return n / 256 * 74;
@@ -193,11 +201,15 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_R4_IQ3XXS:
         case C_R4_IQ2_32:
         case C_R4_IQ2_16:
-        case C_R4_IQ1_16: return n / 256 * 144;
+        case C_R4_IQ1_16:
+        case C_R4_IQ1_32: return n / 256 * 144;
 #else
         case C_R4_IQ3S_32: case C_R4_IQ3XXS_32: case C_R4_IQ2_32:
         case C_R4_IQ1_32:  case C_R4_IQ2_16:    case C_R4_IQ1_16:
             return n / 256 * 144;
+        case C_Q2_K:    return n / 256 * 84;
+        case C_Q5_K:    return n / 256 * 176;
+        case C_Q6_K:    return n / 256 * 210;
 #endif
         default: return 0;
     }
@@ -212,13 +224,16 @@ static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); retu
 // CreateFileMapping / MapViewOfFile for the read-only view of the pack.
 bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     uint8_t* d = (uint8_t*)dst;
+    static std::atomic<unsigned> readers{0};
+    static thread_local const unsigned me = readers.fetch_add(1);
+    HANDLE h = win_readers.empty() ? (HANDLE)win_file : (HANDLE)win_readers[me % win_readers.size()];
     while (n > 0) {
         const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
         OVERLAPPED ov = {};
         ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
         ov.OffsetHigh = (DWORD)(off >> 32);
         DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
+        if (!::ReadFile(h, d, want, &got, &ov) || got == 0) return false;
         d += got;
         off += got;
         n -= got;
@@ -257,6 +272,72 @@ bool Pack::pread_expert(const Expert& x, void* dst) const {
     return true;
 }
 
+void Pack::copy_expert(const Expert& x, void* dst) const {
+    uint8_t* d = (uint8_t*)dst;
+    if (!is_gguf) { std::memcpy(d, map + x.off, x.bytes); return; }
+    std::memcpy(d, map + x.off, x.w1_raw_bytes);
+    if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
+    std::memcpy(d + x.w2off, map + x.w2_file_off, x.w2_raw_bytes);
+    const uint32_t tail = x.w2off + x.w2_raw_bytes;
+    if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
+}
+
+static void touch_pages(const uint8_t* p, uint64_t n) {
+    unsigned acc = 0;
+    for (uint64_t o = 0; o < n; o += 4096) acc += *(const volatile uint8_t*)(p + o);
+    if (n) acc += *(const volatile uint8_t*)(p + n - 1);
+    static thread_local volatile unsigned sink;
+    sink = acc;
+}
+
+static void warm_pages(const uint8_t* const p[2], const uint64_t n[2]) {
+#if defined(_WIN32)
+    struct RangeEntry { void* addr; SIZE_T size; };
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, RangeEntry*, ULONG);
+    static const PrefetchFn fn = reinterpret_cast<PrefetchFn>(::GetProcAddress(::GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"));
+    if (fn) {
+        RangeEntry r[2] = {{const_cast<uint8_t*>(p[0]), (SIZE_T)n[0]}, {const_cast<uint8_t*>(p[1]), (SIZE_T)n[1]}};
+        (void)fn(::GetCurrentProcess(), n[1] ? 2 : 1, r, 0);
+    }
+#endif
+    touch_pages(p[0], n[0]);
+    if (n[1]) touch_pages(p[1], n[1]);
+}
+
+void Pack::warm_expert(const Expert& x) const {
+    const uint8_t* p[2] = {map + x.off, map + x.w2_file_off};
+    const uint64_t n[2] = {is_gguf ? x.w1_raw_bytes : x.bytes, is_gguf ? x.w2_raw_bytes : 0};
+    warm_pages(p, n);
+}
+
+void Pack::finish_warming() {
+    for (auto& t : warmers) t.join();
+    warmers.clear();
+}
+
+void Pack::cool_expert(const Expert& x) const {
+#if defined(_WIN32)
+    // VirtualUnlock on pages that are not locked removes them from the working set (documented side effect); whole pages only, the neighbours keep theirs
+    auto drop = [&](uint64_t off, uint64_t n) {
+        const uintptr_t a = ((uintptr_t)(map + off) + 4095) & ~(uintptr_t)4095, b = (uintptr_t)(map + off + n) & ~(uintptr_t)4095;
+        if (b > a) (void)::VirtualUnlock((void*)a, (SIZE_T)(b - a));
+    };
+    drop(x.off, is_gguf ? x.w1_raw_bytes : x.bytes);
+    if (is_gguf) drop(x.w2_file_off, x.w2_raw_bytes);
+    (void)::SetLastError(0);
+#else
+    (void)x;
+#endif
+}
+
+void Pack::release_map_pages() const {
+#if defined(_WIN32)
+    if (!map) return;
+    for (uint64_t o = 0; o < size; o += 1ull << 30) (void)::VirtualUnlock((void*)(map + o), (SIZE_T)std::min<uint64_t>(1ull << 30, size - o));
+    (void)::SetLastError(0);
+#endif
+}
+
 bool Pack::read_sec1(std::string& err, int threads) {
     if (is_gguf) return true;
     if (sec1buf) return true;
@@ -284,9 +365,25 @@ bool Pack::read_sec1(std::string& err, int threads) {
 void Pack::release_sec1() {
     if (sec1buf) anon_free(sec1buf, sec_len[1]);
     sec1buf = nullptr;
+    // GGUF: the permuted / derived tensors only exist to be uploaded (0.8 GiB of host RAM). ptr() returns null for them afterwards.
+    for (auto& b : synth_bufs) { b.clear(); b.shrink_to_fit(); }
+}
+
+void Pack::renew_readers() {
+#if defined(_WIN32)
+    for (void* h : win_readers) ::CloseHandle((HANDLE)h);
+    win_readers.clear();
+    for (int i = 0; i < 16; ++i) {
+        HANDLE hr = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hr == INVALID_HANDLE_VALUE) break;
+        win_readers.push_back(hr);
+    }
+#endif
 }
 
 void Pack::close() {
+    if (warm_next) warm_next->store((size_t)-1 / 2);  // nothing more to read after an error
+    finish_warming();  // they read the mapping
     release_sec1();
     synth_bufs.clear();
     is_gguf = false;
@@ -295,6 +392,8 @@ void Pack::close() {
     map = nullptr;
     if (win_map) ::CloseHandle((HANDLE)win_map);
     win_map = nullptr;
+    for (void* h : win_readers) ::CloseHandle((HANDLE)h);
+    win_readers.clear();
     if (win_file) ::CloseHandle((HANDLE)win_file);
     win_file = nullptr;
 #else
@@ -313,6 +412,7 @@ bool Pack::open(const std::string& p, std::string& err) {
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hf == INVALID_HANDLE_VALUE) { err = "cannot open " + p; return false; }
     win_file = hf;
+    renew_readers();
     LARGE_INTEGER li;
     if (!::GetFileSizeEx(hf, &li)) { err = "stat failed"; return false; }
     size = (uint64_t)li.QuadPart;
@@ -481,11 +581,17 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
         case 16: return C_IQ2_XXS;
         case 17: return C_IQ2_XS;
         case 18: return C_IQ3_XXS;
+        case 19: return C_IQ1_S;
         case 21: return C_IQ3_S;
         case 22: return C_IQ2_S;
         case 23: return C_IQ4_XS;
         case 29: return C_IQ1_M;
         case 30: return C_BF16;
+#if !defined(STRATA_USE_HIP)
+        case 10: return C_Q2_K;
+        case 13: return C_Q5_K;
+        case 14: return C_Q6_K;
+#endif
         default: return 0;
     }
 }
@@ -496,6 +602,7 @@ static const char* ncx_code_name(int c) {
         case C_BF16: return "BF16";
         case C_Q8_0: return "Q8_0";
         case C_Q4_K: return "Q4_K";
+        case C_IQ1_S: return "IQ1_S";
         case C_IQ1_M: return "IQ1_M";
         case C_IQ2_XXS: return "IQ2_XXS";
         case C_IQ2_XS: return "IQ2_XS";
@@ -503,6 +610,11 @@ static const char* ncx_code_name(int c) {
         case C_IQ3_XXS: return "IQ3_XXS";
         case C_IQ3_S: return "IQ3_S";
         case C_IQ4_XS: return "IQ4_XS";
+#if !defined(STRATA_USE_HIP)
+        case C_Q2_K: return "Q2_K";
+        case C_Q5_K: return "Q5_K";
+        case C_Q6_K: return "Q6_K";
+#endif
         default: return "UNKNOWN";
     }
 }
@@ -551,7 +663,7 @@ bool Pack::open_gguf(std::string& err) {
     if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
 
     uint64_t alignment = 32;
-    int n_blocks = 40;
+    int n_blocks = 40, n_nextn = 0;
     n_experts = 512;
     std::string arch;
     for (uint64_t i = 0; i < nkv; ++i) {
@@ -561,10 +673,32 @@ bool Pack::open_gguf(std::string& err) {
         if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
         if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
         if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
+        if (k == "nemochonk.nextn_predict_layers" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_nextn = (int)v; continue; }
         if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
+        // the engine has these built in: a file that says otherwise would be computed wrong, without a word
+        static const struct { const char* key; double v; } fixed[] = {
+            {"nemochonk.embedding_length", 3072}, {"nemochonk.vocab_size", 262144}, {"nemochonk.expert_used_count", 10}, {"nemochonk.expert_shared_count", 1},
+            {"nemochonk.expert_weights_scale", 3.16}, {"nemochonk.expert_gating_func", 2}, {"nemochonk.moe_latent_size", 768}, {"nemochonk.attention.head_count", 16},
+            {"nemochonk.attention.key_length", 256}, {"nemochonk.attention.value_length", 256}, {"nemochonk.attention.layer_norm_rms_epsilon", 1e-5}, {"nemochonk.attention.layer_norm_epsilon", 1e-6},
+            {"nemochonk.attention.indexer.head_count", 4}, {"nemochonk.attention.indexer.key_length", 128}, {"nemochonk.attention.indexer.top_k", 2048}, {"nemochonk.ssm.conv_kernel", 4},
+            {"nemochonk.ssm.group_count", 24}, {"nemochonk.ssm.state_size", 128}, {"nemochonk.ssm.inner_size", 1536}, {"nemochonk.hyper_connection.count", 3}};
+        if (k == "nemochonk.ssm.decay_min") { err = "gguf sets " + k + ", which this engine does not apply"; return false; }
+        const double* want = nullptr;
+        for (const auto& x : fixed) if (k == x.key) want = &x.v;
+        if (want && (vt == 4 || vt == 5 || vt == 6)) {
+            uint32_t v = 0;
+            if (!r32(v)) return false;
+            float fv = 0;
+            std::memcpy(&fv, &v, 4);
+            const double got = vt == 6 ? (double)fv : vt == 5 ? (double)(int32_t)v : (double)v;
+            if (got < *want * (1 - 1e-4) || got > *want * (1 + 1e-4)) { err = "gguf sets " + k + " = " + std::to_string(got) + ", this engine is built for " + std::to_string(*want); return false; }
+            continue;
+        }
         if (!skip_val(vt)) return false;
     }
     if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+
+    if (n_nextn > 0 && n_nextn < n_blocks) n_blocks -= n_nextn;  // block_count includes the MTP block(s)
 
     struct RawT {
         std::string name;
@@ -597,6 +731,27 @@ bool Pack::open_gguf(std::string& err) {
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
         t.bytes = matrix_bytes(t.code, rows, cols);
         if (t.off + t.bytes > size) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+    }
+
+    if (warm_threads > 0) {
+        // in the order of the file; not the experts (they have their own readers), nor the embedding table (its rows are read when a prompt needs them), nor the MTP block (the drafter loads it)
+        constexpr uint64_t PIECE = 4ull << 20;
+        auto pieces = std::make_shared<std::vector<std::pair<const uint8_t*, uint64_t>>>();
+        for (const auto& t : raws) {
+            if (t.name.find("_exps.") != std::string::npos || t.name == "token_embd.weight") continue;
+            if (t.name.compare(0, 4, "blk.") == 0 && std::atoi(t.name.c_str() + 4) >= n_blocks) continue;
+            for (uint64_t o = 0; o < t.bytes; o += PIECE) pieces->emplace_back(map + t.off + o, std::min(PIECE, t.bytes - o));
+        }
+        std::sort(pieces->begin(), pieces->end());
+        warm_next = std::make_shared<std::atomic<size_t>>(0);
+        for (int k = 0; k < warm_threads; ++k)
+            warmers.emplace_back([pieces, next = warm_next] {
+                for (size_t i; (i = next->fetch_add(1)) < pieces->size();) {
+                    const uint8_t* const p[2] = {(*pieces)[i].first, nullptr};
+                    const uint64_t n[2] = {(*pieces)[i].second, 0};
+                    warm_pages(p, n);
+                }
+            });
     }
 
     auto find_raw = [&](const std::string& n) -> const RawT* {
@@ -775,8 +930,55 @@ bool Pack::open_gguf(std::string& err) {
             }
         }
     }
-    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts)\n",
-                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0);
+    // The MTP block (token + trunk state -> the token after), under the names load_dmtp knows
+    const std::string mb = "blk." + std::to_string(n_blocks) + ".";
+    const RawT* eh = n_nextn == 1 ? find_raw(mb + "nextn.eh_proj.weight") : nullptr;
+    const RawT* mu = find_raw(mb + "ffn_up_exps.weight");
+    const RawT* md = find_raw(mb + "ffn_down_exps.weight");
+    if (eh && mu && md && eh->dims.size() == 2 && eh->dims[0] == 6144 && eh->dims[1] == 3072) {
+        static const char* const names[][2] = {{"mtp_linear.weight", "nextn.eh_proj.weight"},
+            {"mtp_norm_e.weight", "nextn.enorm.weight"}, {"mtp_norm_h.weight", "nextn.hnorm.weight"}, {"mtp_norm.weight", "nextn.shared_head_norm.weight"},
+            {"mtp_layers.0.attention_norm.weight", "attn_norm.weight"}, {"mtp_layers.0.attention.wq.weight", "attn_q.weight"}, {"mtp_layers.0.attention.wk.weight", "attn_k.weight"},
+            {"mtp_layers.0.attention.wv.weight", "attn_v.weight"}, {"mtp_layers.0.attention.wo.weight", "attn_output.weight"}, {"mtp_layers.0.ffn_norm.weight", "ffn_norm.weight"},
+            {"mtp_layers.0.shortcut_moe_pre_norm.weight", "ffn_pre_exp_norm.weight"}, {"mtp_layers.0.gate.weight", "ffn_gate_inp.weight"}, {"mtp_layers.0.router_biases", "exp_probs_b.bias"},
+            {"mtp_layers.0.routed_expert_down_proj.weight", "ffn_latent_down.weight"}, {"mtp_layers.0.routed_expert_up_proj.weight", "ffn_latent_up.weight"},
+            {"mtp_layers.0.routed_expert_norm.weight", "ffn_routed_norm.weight"}, {"mtp_layers.0.shared_experts.w1.weight", "ffn_up_shexp.weight"},
+            {"mtp_layers.0.shared_experts.w2.weight", "ffn_down_shexp.weight"}};
+        bool all = true;
+        for (const auto& n : names) {
+            const RawT* r = find_raw(mb + n[1]);
+            all = all && r;
+            add_alias(n[0], r);
+        }
+        Expert x;
+        x.c1 = (uint8_t)mu->code;
+        x.c2 = (uint8_t)md->code;
+        x.w1_raw_bytes = (uint32_t)matrix_bytes(mu->code, 4096, 768);
+        x.w2_raw_bytes = (uint32_t)matrix_bytes(md->code, 768, 4096);
+        x.w2off = (x.w1_raw_bytes + 63u) & ~63u;
+        x.bytes = x.w2off + ((x.w2_raw_bytes + 63u) & ~63u);
+        x.lid = (uint32_t)n_blocks;
+        x.p_hit = 1.0f / (float)n_experts;
+        for (int g = 0; all && g < n_experts; ++g) {
+            x.off = mu->off + (uint64_t)g * x.w1_raw_bytes;
+            x.w2_file_off = md->off + (uint64_t)g * x.w2_raw_bytes;
+            mtp_experts.push_back(x);
+        }
+    }
+    bool used_strata_prior = false;
+    if (n_blocks == 40 && moe_ids.size() == (size_t)kNemoChonkPriorLayers &&
+        n_experts == kNemoChonkPriorExperts &&
+        experts.size() == (size_t)(kNemoChonkPriorLayers * kNemoChonkPriorExperts)) {
+        for (int l = 0; l < kNemoChonkPriorLayers; ++l) {
+            for (int e = 0; e < kNemoChonkPriorExperts; ++e) {
+                experts[(size_t)l * (size_t)kNemoChonkPriorExperts + (size_t)e].p_hit = nemochonk_gguf_prior(l, e);
+            }
+        }
+        used_strata_prior = true;
+    }
+    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
+                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
+                 used_strata_prior ? "Strata 28x512" : "uniform fallback");
     return true;
 }
 

@@ -85,7 +85,16 @@ class ChatTemplate:
         env.filters.setdefault("items", _mapping_items)             # Jinja < 3.1 can remain in older source installs.
         env.globals["raise_exception"] = raise_exception
         self.source = normalize_baked_chat_template(Path(path).read_text(encoding="utf-8"))
-        self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_hy4 = (
+            "<tool_calls{}>" in self.source
+            or "<\uff5creasoning_mode" in self.source
+            or "<\uff5chy_start:6124c78e\uff5c>" in self.source
+            or "<\uff5chy_start:opensource\uff5c>" in self.source
+            or "<tool_call:6124c78e>" in self.source
+            or "<tool_call:opensource>" in self.source
+        )
+        # Official Hy4.1-Flash chat_template.jinja strictly accepts only 'high' and 'no_think' (no 'max').
+        self._hy4_supports_max = self._is_hy4 and ("'max'" in self.source or '"max"' in self.source)
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         tool_format = _toolformat.tool_format(self.source)
@@ -106,11 +115,15 @@ class ChatTemplate:
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         template_source = self.source
         self.native_json_schema = False          # NemoChonk: the pack's pinned template, extended to write a response schema into `[MODEL_SETTINGS]` (serve/nemochonk_dialect.py)
+        self._gguf_template = False              # NemoChonk: the template of the Contour C2-Lite GGUF, used as it is, as llama.cpp does
         if self._is_nemochonk:
             from serve import nemochonk_dialect as _nd
             patched = _nd.pinned_template(self.source)
             if patched is not None:
                 template_source, self.native_json_schema = patched, True
+            self._gguf_template = _nd.is_gguf_template(self.source)
+            if self._gguf_template:
+                self.native_json_schema = True
         self.template = env.from_string(template_source)
         self.caps = self._detect_caps()
         self.writes_strings_as_is = self._probe_strings_as_is()
@@ -121,14 +134,14 @@ class ChatTemplate:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
+                    if i == len(messages) - 1 or self._gguf_template or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
                                                       and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
-        if self._is_hy4 and kwargs:
+        if self._is_hy4 and (kwargs or tools is not None):
             from serve import hy4_dialect
-            kwargs = hy4_dialect.template_kwargs(kwargs)
+            kwargs = hy4_dialect.template_kwargs(kwargs, tools=tools, allow_max=self._hy4_supports_max)
         elif self._is_inkling2:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
@@ -140,7 +153,12 @@ class ChatTemplate:
             from serve import nemochonk_dialect
             schema = (kwargs or {}).get("json_schema")
             kwargs = nemochonk_dialect.template_kwargs({k: v for k, v in (kwargs or {}).items() if k != "json_schema"})
-            if self.native_json_schema:                          # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
+            if self._gguf_template:                              # the GGUF's own template merges the turns and writes the settings itself; it only needs the call arguments and the tools in its form
+                messages = nemochonk_dialect.canonicalize_calls(messages)
+                tools = nemochonk_dialect.gguf_tools(tools)
+                if schema is not None:
+                    kwargs["json_schema"] = schema
+            elif self.native_json_schema:                        # the pinned template: consecutive turns merged, tools in mistral_common's wrapped form, the response schema in the settings block
                 messages = nemochonk_dialect.prepare_messages(messages)
                 tools = nemochonk_dialect.canonical_tools(tools)
                 settings = nemochonk_dialect.settings_json(kwargs["reasoning_effort"], schema)
@@ -317,15 +335,17 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": dsml_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
-        if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
+        if self._is_hy4:      # Hy4-Flash / Hy4.1-Flash (serve/hy4_dialect.py): supports both :6124c78e (GGUF) and :opensource (HF base)
+            from serve import hy4_dialect as _hy4d
+            hytk_sfx = _hy4d.detect_suffix(self.source)
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
                 messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
                 messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
                 prompt = render(messages, tools)
-                return all(f"<tool_call:opensource>strata_caps_call_{i}<arg_key:opensource>arg</arg_key:opensource><arg_value:opensource>strata_caps_arg_{i}" in prompt
+                return all(f"<tool_call{hytk_sfx}>strata_caps_call_{i}<arg_key{hytk_sfx}>arg</arg_key{hytk_sfx}><arg_value{hytk_sfx}>strata_caps_arg_{i}" in prompt
                            and f"strata_caps_result_{i}" in prompt for i in range(count))
-            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_calls:opensource>")),
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", f"<tool_calls{hytk_sfx}>")),
                     "supports_tool_calls": hy4_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
@@ -466,11 +486,11 @@ def _flag(value) -> bool:
 
 
 def preserve_kwargs(chat_template_kwargs) -> dict:
-    """`preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under BOTH names.
+    """`preserved_thinking` / `preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under ALL THREE names.
 
-    Two names exist for one thing and the templates differ: the `--reasoning-preserve` /
-    `--no-reasoning-preserve` set `preserve_reasoning` (common/arg.cpp), while Qwen's own templates test
-    `preserve_thinking`; the fixed Qwen templates accept either.  Both are set to the same value, so a request
+    Multiple names exist for one thing and the templates differ: `--reasoning-preserve` / `--no-reasoning-preserve` set
+    `preserve_reasoning` (common/arg.cpp), Qwen's own templates test `preserve_thinking`, and Hy4.1-Flash's official
+    `chat_template.jinja` tests `preserved_thinking` (with a `d`). All three are set to the same value, so a request
     means the same thing whichever template the pack carries.
 
     False drops the reasoning of the turns BEFORE the current one and keeps the current turn's (the tool-call loop
@@ -478,10 +498,10 @@ def preserve_kwargs(chat_template_kwargs) -> dict:
     is also the standard default, so this only ever narrows."""
     if not isinstance(chat_template_kwargs, dict):
         return {}
-    for key in ("preserve_reasoning", "preserve_thinking"):
+    for key in ("preserved_thinking", "preserve_reasoning", "preserve_thinking"):
         if key in chat_template_kwargs:
             keep = _flag(chat_template_kwargs[key])
-            return {"preserve_thinking": keep, "preserve_reasoning": keep}
+            return {"preserve_thinking": keep, "preserve_reasoning": keep, "preserved_thinking": keep}
     return {}
 
 
@@ -803,11 +823,19 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     return messages
 
 
+# Set by the server for a template that takes a system message anywhere (the Contour C2-Lite GGUF's): it stays one, as in llama.cpp.
+LATE_SYSTEM_AS_IS = False
+# Set with it: that template puts the results of a turn in the order of its calls, whatever the history lacks.  The ids it sorts by stay in this module, so it is done here.
+RESULTS_BY_CALL = False
+
+
 def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    if LATE_SYSTEM_AS_IS:
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -961,6 +989,25 @@ def _name_tool_results(messages: list[dict]) -> None:
             m["name"] = named[0]
 
 
+def _results_by_call(messages: list[dict]) -> None:
+    """RESULTS_BY_CALL: each run of results in the order of the calls made since the run before it (assistant turns in a row are one turn), those that answer none of them last, as received."""
+    calls: list = []
+    i = 0
+    while i < len(messages):
+        role, j = messages[i]["role"], i + 1
+        if role == "assistant":
+            if not i or messages[i - 1]["role"] != "assistant":
+                calls = []
+            calls += [c.get("_call_id") for c in messages[i].get("tool_calls") or []]
+        elif role == "tool":
+            while j < len(messages) and messages[j]["role"] == "tool":
+                j += 1
+            ids = calls
+            messages[i:j] = sorted(messages[i:j], key=lambda m: ids.index(m["_call_id"]) if m.get("_call_id") and m["_call_id"] in ids else len(ids))
+            calls = []
+        i = j
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """The template pairs results by position, so restore call order while IDs are still available.
 
@@ -968,6 +1015,8 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     received order. IDs are private to this conversion and never reach the template.
     """
     _name_tool_results(messages)
+    if RESULTS_BY_CALL:
+        _results_by_call(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -996,7 +1045,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 # Names the renderer or the thinking-level mapping already own (a client's `chat_template_kwargs` may not set them directly),
 # and the two history switches that change what the model sees of earlier turns: those are #4932's (and #5346's) to add.
 _RESERVED_TEMPLATE_KWARGS = frozenset({"messages", "tools", "add_generation_prompt", "enable_thinking", "reasoning_effort",
-                                       "thinking_mode", "preserve_thinking", "preserve_reasoning"})
+                                       "thinking_mode", "preserve_thinking", "preserve_reasoning", "preserved_thinking"})
 
 
 def custom_template_kwargs(ctk: dict) -> dict:
@@ -1504,7 +1553,7 @@ _LINE_CLOSER = re.compile(r"^</(?:function|tool_call)>", re.M)
 def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
     """#10203 (recover): where the value at the start of `text` ends when the model wrote no `</parameter>` for it (Hy4-Flash writes
     `<parameter=a>` + value, `<parameter=b>` + value, `</tool_call>` and no closer at all).  Only text before the first `</parameter>` of
-    `text` is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
+    `text` (_first_close) is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
     the same lines inside a value, but its pair is closed (`</parameter>`) before anything else follows.  The value ends at
       - the start of a line that is the opener of a declared parameter not set yet (`names`) and ends its line (`<parameter=newString>` + line break;
         `<parameter=limit>25</parameter>` inside a value is a quoted pair), provided the next thing after that opener is another such opener or the
@@ -1513,7 +1562,7 @@ def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
     -> ("end", position); ("hold", position) while the text from there may still become an end (streaming: a partial opener, an opener whose
     follower has not arrived, a closing tag awaiting its own); None for neither.  The earliest candidate decides; at the end of the turn (`final`)
     an opener with nothing after it counts as the end."""
-    f1 = text.find(PARAM_END)
+    f1 = _first_close(text)
     limit = len(text) if f1 < 0 else f1
     names = set(names or ())
 
@@ -1580,7 +1629,7 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
     if names is None or closer is not None or not hold:
         return at
     loose = loose_end(text, final, names)
-    if loose is None:
+    if loose is None or 0 <= at < loose[1]:      # (the strict answer comes first only at an element the value holds)
         return at
     return loose[1] if loose[0] == "end" else -2
 
@@ -1605,6 +1654,7 @@ def param_end_strict(text: str, final: bool = False, name: str | None = None, ho
     # where the quoted openers and FUNC_END are, found once: counting them again before every close was quadratic
     opens = [m.start() for m in _QUOTED_OPEN.finditer(text)]
     closes = [m.start() for m in re.finditer(FUNC_END, text)] if opens else []
+    elements = _element_closes(text)
     while at >= 0:
         if bisect.bisect_left(opens, at) <= bisect.bisect_left(closes, at):
             if hold and text.startswith(PARAM_END, at) and _nested_close(text, at):
@@ -1642,15 +1692,21 @@ def param_end_strict(text: str, final: bool = False, name: str | None = None, ho
                     return at
                 if verdict == "hold":
                     return -2
-            elif after.startswith(FOLLOWERS) or _follower_form(after):    # #6032 R1: the damaged followers
-                return at
-            elif names and opener_at(after, names, final) not in (None, "pending"):
-                return at                       # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
-            elif names is not None and _stub_follows(after):
-                return at                       # #6032 R5 (recover): the model's empty stub, or a repeated closer
+            elif names and (opener := opener_at(after, names, final)) is not None:
+                return -2 if opener == "pending" else at     # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
+            elif after.startswith(FOLLOWERS) or _follower_form(after) or (names is not None and _stub_follows(after)):
+                # #6032 R1: the damaged followers; R5 (recover): the model's empty stub, or a repeated closer
+                if at not in elements or not _ELEMENT_NEXT.match(after):
+                    return at
+                if not final and PARAM_START.startswith(after[re.match(r"<[^<>]*(?:>\s*)?", after).end():]):
+                    return -2        # the call's next `<parameter=` may still follow this tag
+                later = re.search(r"</parameter>|<parameter name=|<tool_call>", after)
+                if later and later[0] == CALL_START:
+                    return at        # no other close before the next call: the value ends here
+                if held < 0 and not later:
+                    held = at
             elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
                     or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
-                    or (names and opener_at(after, names, final) == "pending") \
                     or (names is not None and _stub_follows(after) is None):
                 return at if final else -2
         elif held_ok and held < 0 and text.startswith(PARAM_END, at) and _ends_call(text[at + len(PARAM_END):], final):
@@ -1695,6 +1751,35 @@ def _nested_close(text: str, at: int) -> bool:
     if len(opens) <= text.count(PARAM_END, 0, at):
         return False
     return "\n" not in text[opens[-1]:at]
+
+
+_ELEMENT_TAG = re.compile(r"<(?:/parameter>|parameter[\s>=](?![^<>]*/>))")      # (`<parameter .../>` opens nothing)
+# what can follow an element in a value: a tag (not a stray `<`, `</<` or `<=NAME>`), but not one before the call's next `<parameter=`
+_ELEMENT_NEXT = re.compile(r"</parameter>|(?!<[^<>]*>\s*<parameter=)</?\w")
+
+
+def _element_closes(text: str) -> dict[int, int]:
+    """Where a `</parameter>` closes a `<parameter ...>` element the value itself holds (an XML file, a quoted call): its opener is on
+    the same line, or is the first text or follows a tag on its own line.  An opener further into a sentence is only a mention."""
+    opens, found = [], {}
+    for m in _ELEMENT_TAG.finditer(text):
+        if m[0] != PARAM_END:
+            opens.append(m.start())
+        elif opens:
+            start = opens.pop()
+            before = text[text.rfind("\n", 0, start) + 1:start].rstrip()
+            if "\n" not in text[start:m.start()] or not before or before.endswith(">"):
+                found[m.start()] = start
+    return found
+
+
+def _first_close(text: str) -> int:
+    """Where the first `</parameter>` is that closes no XML element of the value (a `<parameter=X>` pair is not one here); -1: nowhere."""
+    if PARAM_END not in text:
+        return -1
+    elements = _element_closes(text)
+    return next((at for at in (m.start() for m in re.finditer(PARAM_END, text))
+                 if at not in elements or text.startswith(PARAM_START, elements[at])), -1)
 
 
 def close_len(text: str, at: int, closer: str | None = None) -> int:
@@ -2267,6 +2352,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):
+        return value
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)
@@ -3387,7 +3474,7 @@ class OutputParser:
                     tail = rest[rest.rfind("\n") + 1:]
                     if PARAM_START in rest or FUNC_END in rest or CALL_END in rest:
                         lh = loose_end(self.buf[self.svstart:], self._final, self.snames)
-                    elif loose_tail(tail, self.snames) and self.buf.find(PARAM_END, self.svstart) < 0:
+                    elif loose_tail(tail, self.snames) and _first_close(self.buf[self.svstart:]) < 0:
                         lh = ("hold", len(self.buf) - len(tail) - self.svstart)
                     if lh is not None and lh[0] == "hold":
                         safe = min(safe, max(0, lh[1] - (self.sp - self.svstart)))
@@ -4296,18 +4383,19 @@ class Ling32OutputParser(OutputParser):
 
 class NemochonkOutputParser(JsonOutputParser):
     """The parser for NemoChonk-Nano-95B-A7B: the model writes `[THINK]..[/THINK]` for its reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` for each call (serve/nemochonk_dialect.py).  The
-    dialect splits the stream into reasoning and content chunks and writes a whole call as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (the arguments keep
-    their types; parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
+    dialect splits the stream into reasoning, content and calls (a whole one as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>`: the arguments keep their types;
+    parse_tool_call reads that form in recovery mode, which this parser always has on).  The reply starts in the content state: the model opens its own `[THINK]`.
 
-    EVERY feed reaches OutputParser.feed, empty ones too: OutputParser.finish() flushes a held call by feeding "" (#4701), and a subclass that skips an empty feed leaves a final call as raw content
-    (the community dialect's bug, PR #10138)."""
+    That is the only form of a call.  The text around the calls never reaches OutputParser.feed, which would run a `<tool_call>` or an `<invoke>` the answer only quotes (other models' forms)."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools)
+        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools, declared=self._callable if self.schemas else None, known=self._callable)
+        self._dialect.repairs = self.notes                           # one list: the server logs what was repaired
+        self.broken_calls = self._dialect.broken                     # "name: why" of the calls that could not be read: they went back as text
         self._live_call: ToolCall | None = None
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
@@ -4322,61 +4410,78 @@ class NemochonkOutputParser(JsonOutputParser):
         """A clean point to close the thinking at: nothing held in the base parser and no half tag or half call in the dialect."""
         return super().clean and self._live_call is None and not self._dialect.buf and self._dialect.state in ("text", "think")
 
+    @property
+    def writing(self) -> str:
+        """The tool whose call is being written: the call is announced once it is whole, and a long one takes minutes, so the server's status says it meanwhile."""
+        return self._dialect.shown() if self._dialect.state in ("args", "json", "array") else ""
+
+    @property
+    def draft(self) -> bool:
+        """The model is inside a call it began in its thinking: `reasoning_now` says no, and it may never end (a string it forgot to close)."""
+        return self._dialect.draft
+
+    @property
+    def drafted(self) -> int:
+        """The tokens of the calls begun in the thinking that turned out to be thinking."""
+        return self._dialect.drafted
+
+    def drop_draft(self) -> list[Event]:
+        """The server closes the thinking: the open `draft` is part of it."""
+        return self._dispatch(self._dialect.drop_draft())
+
+    def _end_call(self, call: ToolCall) -> Event:
+        missing = [r for r in _tool_params(self.schemas.get(call.name))[1] if isinstance(r, str) and r not in call.arguments]
+        if missing:
+            self.missing_required.append({"name": call.name, "missing": missing})
+        self.lead = True
+        return self._emit_call(call)
+
+    def _whole_call(self, chunk) -> list[Event]:
+        """A whole call of the dialect, as events."""
+        name = self.aliases.get(chunk.name, chunk.name)
+        call = parse_tool_call(chunk.body, self.schemas.get(name), self.notes, recover=True)
+        call.name = name
+        done = self._end_call(call)
+        live = [Event("tool_start", call=call), Event("tool_args", json.dumps(call.arguments, ensure_ascii=False), call=call)] if self.stream_tools else []
+        return live + [done]
+
     def _dispatch(self, chunks: list[tuple[str, object]]) -> list[Event]:
         from serve import nemochonk_dialect
         out: list[Event] = []
-        saw = False
         for kind, chunk in chunks:
-            if kind == "reasoning":
-                out.append(Event("reasoning", chunk))
-            elif kind == "call_open":
-                saw = True
-                raw_name = str(chunk).strip()
-                name = self.aliases.get(raw_name, raw_name)
-                if self._callable(raw_name) or self._callable(name):
-                    self._live_call = ToolCall(name=name, arguments={})
-                    out.append(Event("tool_start", call=self._live_call))
-                else:
-                    self._live_call = None
+            if kind == "call_open":
+                self._live_call = ToolCall(name=self.aliases.get(chunk, chunk), arguments={})
+                out.append(Event("tool_start", call=self._live_call))
             elif kind == "call_args":
-                saw = True
-                if self._live_call is not None and chunk:
-                    out.append(Event("tool_args", chunk, call=self._live_call))
+                out.append(Event("tool_args", chunk, call=self._live_call))
             elif kind == "call_done":
-                saw = True
-                raw_name, raw_json = chunk
-                if self._live_call is not None:
-                    live = self._live_call
-                    self._live_call = None
-                    call = ToolCall(name=live.name, arguments=json.loads(raw_json), id=live.id)
-                    req_fields = ((self.schemas.get(call.name) or {}).get("parameters") or {}).get("required") or []
-                    if req_fields and isinstance(call.arguments, dict):
-                        missing = [r for r in req_fields if r not in call.arguments]
-                        if missing:
-                            self.missing_required.append({"name": call.name, "missing": missing})
-                    self.state, self.lead = "content", True
-                    out.append(self._emit_call(call))
-                else:
-                    out.extend(super().feed(nemochonk_dialect.call_text(raw_name, raw_json)))
-            elif kind == "call_abort":
-                saw = True
-                if self._live_call is not None:
-                    # #211 / #10532: already announced tool_start; leave the unfinished call unexecuted.
-                    self._live_call = None
-                else:
-                    out.extend(super().feed(chunk))
+                live, self._live_call = self._live_call, None
+                out.append(self._end_call(ToolCall(name=live.name, arguments=json.loads(chunk[1]), id=live.id)))
+            elif kind == "call_abort":                                # #211 / #10532: already announced tool_start; leave the unfinished call unexecuted.
+                self._live_call = None
+            elif isinstance(chunk, nemochonk_dialect.WholeCall):
+                out.extend(self._whole_call(chunk))
             else:
-                saw = True
-                out.extend(super().feed(chunk))
-        if not saw:
-            out.extend(super().feed(""))                              # always: a held call / tag of the base parser is looked at on every feed
+                if kind == "content" and self.lead:                   # newlines right after a call
+                    chunk = chunk.lstrip("\n")
+                    self.lead = not chunk
+                if chunk:
+                    out.append(Event(kind, chunk))
         return out
 
     def feed(self, delta: str) -> list[Event]:
         return self._dispatch(self._dialect.feed_channels(delta))
 
+    def feed_token(self, piece: str, *, is_special: bool) -> list[Event]:
+        """One token's text; `is_special`: it is one of the model's own tags.  A tag spelled with ordinary tokens is a quoted one: text."""
+        return self._dispatch(self._dialect.feed_channels(piece, plain=not is_special))
+
     def finish(self, reason: str | None = None) -> list[Event]:
         out = self._dispatch(self._dialect.feed_channels("", final=True, reason=reason))
+        names = self._dialect.undeclared
+        self.unread, self.unread_names = len(names), [x[:80] for x in names[:5]]
+        self.cut_call = self._dialect.cut                            # the name of the call that max tokens cut
+        self.unread_chars = self._dialect.unread_chars               # how much of the answer is the text of that one and of the broken ones
         return out + super().finish(reason)
 
 

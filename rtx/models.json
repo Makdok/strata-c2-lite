@@ -1,0 +1,53 @@
+{
+  "about": "The files this engine was made for, the closest to the original model first. chosen false: never the choice of setup.ps1, only of the person (IQ2_XS is 3 GB larger than IQ2_XXS and not better in the tests of ISTA-DASLab, 81.6 against 82.3). experts_gib: the experts alone, which setup.ps1 shares between the card and the RAM. same_choice: how often the first choice of the next token is the one of the original model, on 21,913 tokens of replies, read with llama.cpp.",
+  "models": [
+    {
+      "id": "IQ3_S", "experts_gib": 33.2, "same_choice": "92.9 %", "bytes": 39965122144,
+      "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+      "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "sha256": "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"
+    },
+    {
+      "id": "IQ3_XXS", "experts_gib": 30.4, "same_choice": "92.3 %", "bytes": 37009231456,
+      "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+      "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "sha256": "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"
+    },
+    {
+      "id": "IQ2_S", "experts_gib": 27.7, "same_choice": "91.3 %", "bytes": 34051706464,
+      "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+      "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "sha256": "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"
+    },
+    {
+      "id": "IQ2_XS", "chosen": false, "experts_gib": 25.0, "same_choice": "", "bytes": 31086095968,
+      "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+      "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "sha256": "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"
+    },
+    {
+      "id": "IQ2_XXS", "experts_gib": 22.6, "same_choice": "87.6 %", "bytes": 28141301344,
+      "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+      "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "sha256": "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"
+    },
+    {
+      "id": "C2-Lite", "chosen": false, "experts_gib": 23.1, "same_choice": "83.3 %", "bytes": 29397340000,
+      "file": "Contour-C2-Lite-95B-A7B-MTP.gguf",
+      "repo": "nivhypyr/Contour-C2-Lite-NemoChonk-Nano-95B-A7B-GGUF",
+      "sha256": "b78eb872bc4002e8dbefcbc2ea44519dfe0117192266f721372f0139f30cc3eb"
+    }
+  ],
+  "drafter": {
+    "id": "the drafter", "bytes": 1075544064,
+    "file": "NemoChonk-Nano-95B-A7B-DMTP5.strata",
+    "repo": "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+    "sha256": "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"
+  },
+  "pictures": {
+    "id": "the picture reader", "bytes": 1742110720,
+    "file": "NemoChonk-Nano-95B-A7B-Vision.strata",
+    "repo": "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+    "sha256": "61441ddcea8bba6e78495407f3e85ce6b2d04b9c15a16012b664d32c4b7259bf"
+  }
+}

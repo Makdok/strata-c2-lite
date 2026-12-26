@@ -230,6 +230,9 @@ struct LogitCand { int32_t id; float val; };
 void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
                           LogitCand* d_out, int max_out, cudaStream_t st,
                           int top_k = 0, uint32_t* d_hist = nullptr, float* d_cut = nullptr);
+struct LogitRow { int32_t n; float max; };  // candidates of a row (they may be more than max_out: the first ones are there), its largest logit
+constexpr int LOGIT_PARTS = 32;
+void launch_filter_rows(const float* logits, int rows, int vocab, float offset, float* d_part /* [rows * LOGIT_PARTS] */, LogitRow* d_row, LogitCand* d_out, int max_out, cudaStream_t st);
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);

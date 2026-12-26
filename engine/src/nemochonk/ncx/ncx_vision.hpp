@@ -18,6 +18,7 @@
 // rounding points, noise as large as the reference's own).
 // Policy (owner): cards with < 24 GB VRAM run it on the CPU, >= 24 GB (and UMA devices) on the GPU; a flag overrides
 // (ncx_vision_pick_gpu).
+// This fork adds the reader on demand (load(..., on_demand)), for the cards below that: the GPU path, with the weights brought from the file for each picture.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -42,14 +43,18 @@ struct NcxVision {
     // GPU + fp32_activations: TF32 tensor-core GEMMs (1.8x faster than exact fp32, a little noisier, see above).
     bool allow_tf32 = false;
 
-    bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
+    // on_demand, with use_gpu: the card reads the pictures, but the weights of the reader do not stay on it. They come from the file while a picture is read, one layer ahead of the computation, and
+    // between two pictures only 96 MiB of RAM are held, and nothing on the card
+    bool load(const std::string& vision_pack, bool use_gpu, std::string& err, bool on_demand = false);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
     // out_bf16: n_tokens*3072 bf16 bit patterns; grid_h = h/28, grid_w = w/28 (merged grid).
     bool encode(const float* rgb_chw_normalized, int h, int w, std::vector<uint16_t>& out_bf16, int& grid_h, int& grid_w,
                 std::string& err);
     size_t vram_bytes() const;  // weights + scratch held on the GPU
+    size_t work_bytes(int h, int w) const;  // VRAM that encode() takes on top of them, and gives back, for a picture of this size
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;
+    bool on_demand() const;
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
     double last_ms[4] = {0, 0, 0, 0};
 

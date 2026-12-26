@@ -131,6 +131,8 @@ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, i
                      float* out);
 void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
+// GGUF codes that have SIMD expert kernels: 31 = IQ1_S to 40, 48 = Q2_K (Q5_K and Q6_K are trunk formats: scalar only)
+inline bool iq_simd_code(int code) { return (code >= 31 && code <= 40) || code == 48; }
 void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
