@@ -3805,6 +3805,7 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
 // ============================================================================
 // 6a. rdna3: fewer launches on the routed-expert side of a decode window (NCX_XCHAIN). Same sums in the same order as the kernels they replace.
 // ============================================================================
+#if defined(STRATA_USE_HIP)  // launched by ncx_amd/ only
 // router gate (N1 rows, float out) + latent down projection (N2 rows, bf16 out, optional copy in mapped host memory) in one grid
 template <int M_CONST>
 __global__ void __launch_bounds__(128) k_gate_down(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W1, const __nv_bfloat16* __restrict__ W2,
@@ -3885,6 +3886,7 @@ __global__ void __launch_bounds__(256) k_combine_norm(const float* __restrict__ 
 void nc_combine_norm(const float* y, const float* wts, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int K10, float eps, cudaStream_t stream) {
     k_combine_norm<<<T, 256, 0, stream>>>(y, wts, w, out, K10, eps, 768);
 }
+#endif  // STRATA_USE_HIP
 
 // ============================================================================
 // 6b. Roofline 0B-SMEM, 128-bit uint4, Register-Only E2M1 Native CUDA MXFP4 Experts

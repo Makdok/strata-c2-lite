@@ -115,7 +115,7 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "ling-3.2-air"
     if arch == "qwen4exp_q4_lite" or "strata-q4-lite" in str(cfg.get("exe") or "").lower():
         return "qwen4-35b-a3b"
-    if arch == "nemochonk" or "strata-nemochonk" in str(cfg.get("exe") or "").lower():
+    if arch == "nemochonk" or any(n in str(cfg.get("exe") or "").lower() for n in ("strata-nemochonk", "antchonk")):
         return "nemochonk"
     if arch == "muse-glimmer" or "strata-glimmer" in str(cfg.get("exe") or "").lower() or "strata-muse" in str(cfg.get("exe") or "").lower():
         return "glimmer"

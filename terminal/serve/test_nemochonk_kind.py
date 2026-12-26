@@ -164,9 +164,11 @@ class KindTest(unittest.TestCase):
         # Explicit positive seed is preserved verbatim (both greedy and sampled).
         self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 12345}, nemochonk=True), " temperature=0.8 seed=12345")
         self.assertEqual(StrataEngine.sampling_keys({"temperature": 0, "seed": 12345}, nemochonk=True), " seed=12345")
-        # Sampled requests with omitted, 0, or -1 seed receive a fresh positive 31-bit random seed.
+        # 0 is a seed like another.
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 0}, nemochonk=True), " temperature=0.8 seed=0")
+        # Sampled requests with an omitted or a negative seed receive a fresh positive 31-bit random seed.
         seen = set()
-        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": 0}, {"temperature": 1.0, "seed": -1}):
+        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": -1}, {"temperature": 1.0, "seed": -7}):
             toks = dict(tok.split("=", 1) for tok in StrataEngine.sampling_keys(req, nemochonk=True).split())
             self.assertIn("seed", toks)
             sv = int(toks["seed"])

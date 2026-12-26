@@ -27,7 +27,7 @@
 
   function paint(canvas, sample, model) {
     const {rates, trace, metrics} = sample;
-    const summary = ["Strata Monitor", model, ...rates.map(([k,v]) => k + " · " + (v === "–" ? v : v + " tok/s")),
+    const summary = ["antchonk Monitor", model, ...rates.map(([k,v]) => k + " · " + (v === "–" ? v : v + " tok/s")),
       metrics.map(([k,v]) => k + " " + v).join("   ·   ")].filter(Boolean).join("\n");
     canvas.setAttribute("aria-label", summary);
     let c;
@@ -50,12 +50,7 @@
     c.fillStyle = dark ? "#191c1e" : "#fbfcfb";
     c.fillRect(0, 0, 600, 400);
     c.lineCap = c.lineJoin = "round";
-    for (let i = 0; i < 3; i++) {
-      const mid = i === 1;
-      c.beginPath(); c.lineWidth = 5; c.strokeStyle = mid ? "#10b981" : ink;
-      c.moveTo(mid ? 32 : 36, 34 + i * 8); c.lineTo(mid ? 56 : 52, 34 + i * 8); c.stroke();
-    }
-    text("strata", 68, 51, 29, 740);
+    text("antchonk", 30, 51, 29, 740);
     text("Monitor", 570, 49, 21, 550, dim, 160, "right");
     if (model) text(model, 30, 87, 21, 570);
     else line(30, 78, 540);
@@ -160,7 +155,7 @@
           return;
         }
         // File sharing, clipboard images and PNG downloads are independent browser capabilities.
-        const filename = "strata-monitor.png";
+        const filename = "antchonk-monitor.png";
         let payload;
         try {
           if (navigator.share && navigator.canShare && window.File) {

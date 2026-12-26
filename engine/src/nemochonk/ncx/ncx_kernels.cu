@@ -6,8 +6,6 @@
 #include "../nc_pdl.cuh"
 #if !defined(STRATA_USE_HIP)
 #include <cooperative_groups.h>
-#else
-#include "ncx_r3_common.cuh"
 #endif
 
 #include <algorithm>
@@ -249,6 +247,12 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
             for (int k = 0; k < 8; ++k) v[k] = d * static_cast<float>(qs[k]);
             break;
         }
+        case DC_Q2_K:
+        case DC_Q5_K:
+        case DC_Q6_K:
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = iq_sb_dec_dev(code, sb, lane * 8 + k);
+            break;
         default:
             #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = 0.0f;
@@ -701,7 +705,6 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
-#include "ncx_r3_iq.cuh"
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
@@ -792,7 +795,7 @@ __global__ void k_expert_iq_w2(const ExpDesc* __restrict__ tab, const int* __res
 
 // run the pairs in d_pairs[0..np) (or all T*K10 pairs when d_pairs == nullptr); tab is indexed by expert id
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
-                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st, int n_present) {
+                         const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st) {
     if (np <= 0) return;
     static const int x_skip = std::getenv("NCX_X_SKIP") ? std::atoi(std::getenv("NCX_X_SKIP")) : 0;  // sp-moe experiment: 1 = skip the expert kernels (garbage output, upper bound of what a faster kernel can give)
     if (x_skip == 1) return;
@@ -819,7 +822,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         return;
     }
     if (!g_grouped_dp4a && launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
-    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, n_present)) return;
+    if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
 #if defined(STRATA_USE_HIP)
@@ -1351,22 +1354,6 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }
-}  // namespace ncx
-#if defined(STRATA_USE_HIP)
-#include "ncx_r3_copy.cuh"
-#endif
-namespace ncx {
-
-// rdna3: router ids + latent of a decode window written straight into mapped (fine-grained) host memory: one small launch on the compute queue
-// instead of two copy commands between kernels. The caller waits on an event recorded behind it.
-__global__ void k_router_to_host(const int* __restrict__ ids, const uint32_t* __restrict__ lat, int K10, int LAT2, int* __restrict__ h_ids, uint32_t* __restrict__ h_lat) {
-    const int t = blockIdx.x, i = threadIdx.x;
-    if (i < K10) h_ids[t * K10 + i] = ids[t * K10 + i];
-    if (h_lat) for (int j = i; j < LAT2; j += blockDim.x) h_lat[(size_t)t * LAT2 + j] = lat[(size_t)t * LAT2 + j];
-}
-void launch_router_to_host(const int* ids, const __nv_bfloat16* lat, int T, int K10, int LATN, int* h_ids, uint32_t* h_lat, cudaStream_t st) {
-    k_router_to_host<<<T, 128, 0, st>>>(ids, reinterpret_cast<const uint32_t*>(lat), K10, LATN / 2, h_ids, h_lat);
-}
 
 // kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
 __global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
@@ -1586,15 +1573,9 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
-#include "ncx_topk_par.cuh"
-#if defined(STRATA_USE_HIP)
-#include "ncx_r3_gate.cuh"
-#include "ncx_r3_flow.cuh"
-#endif
 
 namespace ncx {
 
-R3Switch r3_switch;
 bool reserve_gdp_halo(int T) { return gdppp::reserve_gdp_halo(T); }
 
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
@@ -2056,22 +2037,6 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
     dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
 }
 
-#if defined(STRATA_USE_HIP)
-int dsa_score_rows(int rows) { return r3dsa::score_rows(rows); }
-size_t dsa_score_elems(size_t elems, size_t max_ctx) { return r3dsa::score_elems(elems, max_ctx); }
-bool launch_gate_gemm_f32(const __nv_bfloat16* x, const __nv_bfloat16* w, float* y, int M, int N, int K, cudaStream_t st) {
-    return r3gate::launch_gemm_f32(x, w, y, M, N, K, st);
-}
-#else
-int dsa_score_rows(int rows) { return rows >= 32 ? rows & ~31 : rows; }
-size_t dsa_score_elems(size_t elems, size_t) { return elems; }
-bool launch_gate_gemm_f32(const __nv_bfloat16*, const __nv_bfloat16*, float*, int, int, int, cudaStream_t) { return false; }
-#endif
-
-bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, uint32_t* scratch, size_t scratch_words, cudaStream_t st) {
-    return dsapp::launch_topk_par(scores, stride, topk_out, pos_start, T, topk, scratch, scratch_words, st);
-}
-
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
@@ -2146,6 +2111,54 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
         return;
     }
     k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
+}
+
+// The rows of a pass filtered in two launches, for one wait of the host: the largest logit of each part of a row, then its candidates, their count and its maximum. Same candidates as
+// launch_filter_logits() without top_k. The maximum never takes a NaN and keeps an infinity, as nc_argmax_f32 does: the host must see it.
+__global__ void __launch_bounds__(256) k_rows_max(const float* __restrict__ logits, int vocab, float* __restrict__ part, LogitRow* __restrict__ out) {
+    __shared__ float s_max[8];
+    const int r = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float* row = logits + (size_t)r * vocab;
+    float mx = -FLT_MAX;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += LOGIT_PARTS * 256) {
+        const float v = row[i];
+        if (v > mx) mx = v;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    if (lane == 0) s_max[warp] = mx;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, s_max[w]);
+    part[r * LOGIT_PARTS + blockIdx.x] = mx;
+    if (blockIdx.x == 0) out[r].n = 0;
+}
+
+__global__ void __launch_bounds__(256) k_rows_filter(const float* __restrict__ logits, int vocab, const float* __restrict__ part, float offset, LogitRow* __restrict__ out,
+                                                     LogitCand* __restrict__ cand, int max_out) {
+    const int r = blockIdx.y;
+    const float* row = logits + (size_t)r * vocab;
+    float mx = part[r * LOGIT_PARTS + (threadIdx.x & 31)];
+    static_assert(LOGIT_PARTS == 32, "one part per lane");
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+    if (blockIdx.x == 0 && threadIdx.x == 0) out[r].max = mx;
+    const float thr = mx + offset;
+    const int stride = gridDim.x * 256;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += stride) {
+        const float v = row[i];
+        if (!(isfinite(v) && v >= thr)) continue;
+        const int at = atomicAdd(&out[r].n, 1);
+        if (at < max_out) {
+            cand[(size_t)r * max_out + at].id = i;
+            cand[(size_t)r * max_out + at].val = v;
+        }
+    }
+}
+
+void launch_filter_rows(const float* logits, int rows, int vocab, float offset, float* d_part, LogitRow* d_row, LogitCand* d_out, int max_out, cudaStream_t st) {
+    k_rows_max<<<dim3(LOGIT_PARTS, rows), 256, 0, st>>>(logits, vocab, d_part, d_row);
+    k_rows_filter<<<dim3(128, rows), 256, 0, st>>>(logits, vocab, d_part, offset, d_row, d_out, max_out);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -2223,13 +2236,6 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
-}
-#endif
-
-#if defined(STRATA_USE_HIP)
-bool launch_gdp_in6(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* w_decay, int n_decay,
-                    const __nv_bfloat16* w_beta, int n_beta, const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
-    return hipiq::launch_gdp_in6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 }
 #endif
 

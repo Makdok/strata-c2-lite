@@ -27,6 +27,7 @@ public:
 class PoolArena {
 public:
     bool init(int, size_t, size_t = 0) { return false; }
+    bool reserve_only(int, size_t, size_t) { return false; }
     uint8_t* base() const { return nullptr; }
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
@@ -176,6 +177,18 @@ public:
         const auto& a = strata::nemochonk::NcVmmApi::get();
         if (a.reserve(&va_, reserved_, gran_, 0, 0) != CUDA_SUCCESS) { va_ = 0; reserved_ = 0; return false; }
         if (grow_to(reserved_) < bytes) { release_all(); return false; }
+        return true;
+    }
+    // reserve the addresses only: grow_to() maps memory as the caller needs it
+    bool reserve_only(int dev, size_t bytes, size_t chunk_hint) {
+        release_all();
+        dev_ = dev;
+        gran_ = (size_t)strata::nemochonk::nc_vmm_granularity(dev);
+        if (gran_ == 0 || bytes == 0) return false;
+        chunk_ = round_up(std::max(gran_, chunk_hint));
+        reserved_ = round_up(bytes);
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        if (a.reserve(&va_, reserved_, gran_, 0, 0) != CUDA_SUCCESS) { va_ = 0; reserved_ = 0; return false; }
         return true;
     }
     uint8_t* base() const { return reinterpret_cast<uint8_t*>(va_); }

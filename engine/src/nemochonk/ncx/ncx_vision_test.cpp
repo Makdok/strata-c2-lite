@@ -1,5 +1,5 @@
 // ncx_vision_test - run the Pixtral vision encoder of a NemoChonk Vision pack on one image.
-//   ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--auto] [--threads N] [--reps N]
+//   ncx_vision_test --pack Vision.strata --image X.png [--size HxW] [--cpu|--gpu|--demand|--auto] [--threads N] [--reps N]
 //                   [--fp32 (default: fp32 activations + GEMMs) | --tf32 (fp32 activations, TF32 GEMMs on GPU) | --bf16 (reference numerics)]
 //                   [--dump out.bin (bf16 [n_tokens, 3072])] [--dump-input in.f32 (float [3, H, W])]
 //   or --input-f32 in.f32 --size HxW to feed an already normalised image.
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--attention-test") return attention_test();
     std::string pack, image, inf32, dump, dump_in, mode = "auto";
     int th = 0, tw = 0, threads = 0, reps = 3, dev = 0;
-    bool fp32 = true, tf32 = false;
+    bool fp32 = true, tf32 = false, demand = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
             if (std::sscanf(s.c_str(), "%dx%d", &th, &tw) != 2) th = tw = 0;
         } else if (a == "--cpu") mode = "cpu";
         else if (a == "--gpu") mode = "gpu";
+        else if (a == "--demand") mode = "gpu", demand = true;
         else if (a == "--auto") mode = "auto";
         else if (a == "--fp32") fp32 = true, tf32 = false;
         else if (a == "--bf16") fp32 = tf32 = false;
@@ -163,7 +164,7 @@ int main(int argc, char** argv) {
     vis.allow_tf32 = tf32;
     std::string err;
     double t0 = now_ms();
-    if (!vis.load(pack, gpu, err)) {
+    if (!vis.load(pack, gpu, err, demand)) {
         std::fprintf(stderr, "load failed: %s\n", err.c_str());
         return 1;
     }

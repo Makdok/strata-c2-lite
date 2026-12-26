@@ -5,9 +5,6 @@
 // Portable across CUDA (sm_70..sm_120) and HIP (RDNA2..RDNA4).
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
-#if defined(STRATA_USE_HIP)
-#include "ncx_gdp_rdna3_seq.cuh"
-#endif
 
 #include "ncx_gdp_halo_plan.hpp"
 
@@ -1083,12 +1080,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
     if (g_probe) g_probe("g_conv");
-#if defined(STRATA_USE_HIP)
-    static const int scan_env = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : (r3_env("NCX_R3") || hip_grouped_arch_gen() == 10 ? 0 : 2);
-    const int scan_mode = r3_switch.gdp >= 0 ? r3_switch.gdp : scan_env;
-#else
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
-#endif
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
     if (s_sm_major[dev] == 0) {
@@ -1111,12 +1103,8 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     } else
 #else
     (void)wy_ws; (void)wy_ws_bytes;
-    // NCX_GDP_SCAN : 0 = k_gdp_r3_seq (same bits as 1) or, on RDNA2, k_gdp_scan_wave (the chunk's system in registers),
-    // 1 = k_gdp_scan_strided (FP32 reference), 2 = k_gdp_scan_prompt (former default)
-    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {
+    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
         k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
-    } else if (scan_mode == 0 && T > 0 && hip_grouped_arch_gen() > 10) {  // lanes of 32 only
-        gdpseq::k_gdp_r3_seq<<<dim3(H, 8), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
 #endif
     if (scan_mode == 1) {

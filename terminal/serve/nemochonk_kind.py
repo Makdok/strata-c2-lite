@@ -37,7 +37,7 @@ from pathlib import Path
 from strata_control import nemochonk_family
 
 ARCH = "nemochonk"
-EXE_PREFIX = "strata-nemochonk"
+EXE_PREFIX = ("strata-nemochonk", "antchonk")          # the engine's own name, and the one this fork gives it
 REFERENCE = "component:strata-nemochonk"
 #: the id that ends a reply: </s> 2
 END_TEXTS = ("</s>",)

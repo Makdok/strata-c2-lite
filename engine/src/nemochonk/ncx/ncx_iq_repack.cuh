@@ -1,7 +1,7 @@
 // ncx_iq_repack.cuh - Cleanroom lossless VRAM-headroom IQ* -> 144 B R4 repacker for NemoChonk GSQ-RCO.
 // Included by ncx_kernels.cu inside namespace ncx (after ncx_codec.cuh).
 //
-// Repacks IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S blocks into 16-byte-aligned 144 B / 256-weight
+// Repacks IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S blocks into 16-byte-aligned 144 B / 256-weight
 // RepackR4Block tiles (DC_R4_IQ3S_32 .. DC_R4_IQ1_16), eliminating all codebook LUT loads, unaligned
 // accesses, and bit-packed sign/scale extraction while remaining 100% mathematically lossless.
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.

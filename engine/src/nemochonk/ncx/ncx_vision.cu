@@ -34,8 +34,12 @@ static inline rocblas_status cublasGemmStridedBatchedEx(
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -207,6 +211,89 @@ template <> struct DT<float> { static constexpr cudaDataType_t v = CUDA_R_32F; }
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------
+// The reader on demand: its weights, from the file to the card, while a picture is read. A few threads read the next pieces into a small ring; the thread that computes sends them on, in order.
+// ------------------------------------------------------------------------------------------------
+struct WeightFeed {
+    static constexpr size_t PIECE = 8ull << 20;
+    static constexpr int ROOMS = 12, READERS = 4;
+    static constexpr size_t RING = PIECE * ROOMS;  // 96 MiB of RAM
+    struct Piece {
+        uint64_t off;      // in the file
+        size_t bytes, at;  // at: its place among the weights of its stage
+    };
+    const ncx::Pack& pk;
+    const std::vector<Piece>& list;
+    const int dev;
+    uint8_t* const host;  // the ring
+    cudaEvent_t gone[ROOMS] = {};  // the copy out of this room is over
+    std::vector<char> state;       // of each piece: 0 on its way, 1 in its room, 2 the file could not be read
+    size_t taken = 0, sent = 0;    // pieces given to a reader, pieces whose copy to the card was asked for
+    bool stop = false;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::thread> readers;
+
+    WeightFeed(const ncx::Pack& pack, const std::vector<Piece>& pieces, int device, uint8_t* ring) : pk(pack), list(pieces), dev(device), host(ring), state(pieces.size(), 0) {}
+    // the copies must be over
+    ~WeightFeed() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        for (std::thread& t : readers) t.join();
+        for (cudaEvent_t e : gone) if (e) cudaEventDestroy(e);
+    }
+    bool start(std::string& err) {
+        for (cudaEvent_t& e : gone) VCK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming | cudaEventBlockingSync));
+        for (int i = 0; i < READERS; ++i) readers.emplace_back([this] { run(); });
+        return true;
+    }
+    void run() {
+        cudaSetDevice(dev);
+        for (;;) {
+            size_t p;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || taken >= list.size() || taken < sent + ROOMS; });
+                if (stop || taken >= list.size()) return;
+                p = taken++;
+            }
+            const size_t room = p % ROOMS;
+            bool ok = p < (size_t)ROOMS || cudaEventSynchronize(gone[room]) == cudaSuccess;
+            ok = ok && pk.pread_all(host + room * PIECE, list[p].off, list[p].bytes);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                state[p] = ok ? 1 : 2;
+            }
+            cv.notify_all();
+        }
+    }
+    // the pieces up to `end`, to their places behind `dst`
+    bool send(size_t end, uint8_t* dst, cudaStream_t copies, std::string& err) {
+        while (sent < end) {
+            const size_t p = sent, room = p % ROOMS;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return state[p] != 0; });
+                if (state[p] == 2) {
+                    err = "the file of the picture reader could not be read: " + pk.path;
+                    return false;
+                }
+            }
+            VCK(cudaMemcpyAsync(dst + list[p].at, host + room * PIECE, list[p].bytes, cudaMemcpyHostToDevice, copies));
+            VCK(cudaEventRecord(gone[room], copies));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ++sent;
+            }
+            cv.notify_all();
+        }
+        return true;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------
 // GPU encoder
 // ------------------------------------------------------------------------------------------------
 struct GpuVision {
@@ -235,16 +322,58 @@ struct GpuVision {
     std::vector<Layer> layers;
     void* wscr = nullptr;  // decoded weight scratch (largest matrix, bf16 or f32)
     size_t wscr_elems = 0;
-    void* act = nullptr;  // activations (grown on demand)
+    void* act = nullptr;  // activations, while a picture is read
     size_t act_bytes = 0;
+    float fr[64];
+
+    // On demand: the weights are used in stages, the patches, the 30 layers, then the projector. Two places on the card take them in turn: the next stage arrives in one while the other is in use
+    static constexpr int STAGES = 32;
+    struct Name {
+        void** to;  // the pointer to the weights, set when they arrive
+        uint64_t off;
+        size_t bytes, at;
+    };
+    struct Stage {
+        std::vector<Name> names;
+        size_t end = 0;  // the pieces of the file up to this stage, included
+    };
+    const ncx::Pack* demand = nullptr;  // null: the weights stay on the card
+    std::vector<Stage> stages;
+    std::vector<WeightFeed::Piece> pieces;
+    size_t place_bytes = 0;  // the largest stage
+    uint8_t* places = nullptr;
+    uint8_t* ring = nullptr;  // of WeightFeed
+    bool ring_pinned = false;
+    cudaStream_t cp = nullptr;
+    cudaEvent_t there[2] = {}, used[2] = {};
+    std::unique_ptr<WeightFeed> feed;
 
     ~GpuVision() {
         cudaSetDevice(dev);
+        feed.reset();
+        if (ring_pinned) cudaFreeHost(ring);
+        else std::free(ring);
         for (void* p : allocs) cudaFree(p);
         if (act) cudaFree(act);
+        for (cudaEvent_t e : {there[0], there[1], used[0], used[1]}) if (e) cudaEventDestroy(e);
         if (cb) cublasDestroy(cb);
+        if (cp) cudaStreamDestroy(cp);
         if (st) cudaStreamDestroy(st);
     }
+    // what the card needs besides memory. On demand it waits for the first picture
+    bool wake(std::string& err) {
+        if (!st) VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        if (!cb) VCB(cublasCreate(&cb));
+        VCB(cublasSetStream(cb, st));
+        if (demand) {
+            if (!cp) VCK(cudaStreamCreateWithFlags(&cp, cudaStreamNonBlocking));
+            for (cudaEvent_t* e : {&there[0], &there[1], &used[0], &used[1]}) if (!*e) VCK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        }
+        return true;
+    }
+    static size_t up256(size_t n) { return (n + 255) / 256 * 256; }
+    // the VRAM of the weights while a picture is read on demand: the two places, one decoded matrix, and the frequencies
+    size_t demand_bytes() const { return demand ? 2 * place_bytes + up256(wscr_elems * (fp32 ? 4 : 2)) + sizeof(fr) : 0; }
     bool dalloc(void** p, size_t bytes, std::string& err) {
         VCK(cudaMalloc(p, bytes));
         allocs.push_back(*p);
@@ -252,11 +381,12 @@ struct GpuVision {
         return true;
     }
 
-    bool load(const ncx::Pack& pk, std::string& err) {
+    bool load(const ncx::Pack& pk, bool on_demand, std::string& err) {
         VCK(cudaSetDevice(dev));
-        VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        VCB(cublasCreate(&cb));
-        VCB(cublasSetStream(cb, st));
+        demand = on_demand ? &pk : nullptr;
+        if (!demand && !wake(err)) return false;
+        stages.resize(STAGES);
+        size_t stage = 0;
         auto get = [&](const std::string& name, int code) -> const ncx::Tensor* {
             const ncx::Tensor* t = pk.find(name);
             if (!t) err = "vision pack: missing tensor " + name;
@@ -267,6 +397,10 @@ struct GpuVision {
             return t;
         };
         auto upload = [&](const ncx::Tensor* t, void** dst) -> bool {
+            if (demand) {
+                stages[stage].names.push_back(Name{dst, t->off, (size_t)t->bytes, 0});
+                return true;
+            }
             if (!dalloc(dst, t->bytes, err)) return false;
             VCK(cudaMemcpy(*dst, pk.ptr(*t), t->bytes, cudaMemcpyHostToDevice));
             return true;
@@ -302,12 +436,14 @@ struct GpuVision {
         for (int l = 0; ok && l < 30; ++l) {
             const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
             Layer& L = layers[(size_t)l];
+            stage = (size_t)l + 1;
             ok = f32(p + "attention_norm.weight", &L.attn_norm) && f32(p + "ffn_norm.weight", &L.ffn_norm) &&
                  qmat(p + "attention.wq.weight", L.wq) && qmat(p + "attention.wk.weight", L.wk) &&
                  qmat(p + "attention.wv.weight", L.wv) && qmat(p + "attention.wo.weight", L.wo) &&
                  qmat(p + "feed_forward.w1.weight", L.w1) && qmat(p + "feed_forward.w2.weight", L.w2) &&
                  qmat(p + "feed_forward.w3.weight", L.w3);
         }
+        stage = STAGES - 1;
         ok = ok && f32("pre_mm_projector_norm.weight", &pre_mm) && bmat("patch_merger.merging_layer.weight", merger) &&
              bmat("vision_language_adapter.w_in.weight", w_in) && bmat("vision_language_adapter.w_out.weight", w_out);
         if (!ok) return false;
@@ -315,9 +451,29 @@ struct GpuVision {
             err = "vision pack: unexpected projector shapes";
             return false;
         }
-        if (!dalloc(&wscr, wscr_elems * (fp32 ? 4 : 2), err)) return false;
-        float fr[64];
         for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, (float)(2 * j) / 128.0f);
+        if (demand) {
+            for (Stage& s : stages) {
+                std::sort(s.names.begin(), s.names.end(), [](const Name& a, const Name& b) { return a.off < b.off; });  // in the order of the file
+                size_t at = 0;
+                for (Name& n : s.names) {
+                    n.at = at;
+                    at += up256(n.bytes);
+                    for (size_t o = 0; o < n.bytes; o += WeightFeed::PIECE) pieces.push_back({n.off + o, std::min(WeightFeed::PIECE, n.bytes - o), n.at + o});
+                }
+                s.end = pieces.size();
+                place_bytes = std::max(place_bytes, at);
+            }
+            // Kept from now on: once the experts and a few conversations are in RAM, Windows can refuse to pin more. Memory that is not pinned does as well, a little slower
+            ring_pinned = cudaHostAlloc((void**)&ring, WeightFeed::RING, cudaHostAllocDefault) == cudaSuccess;
+            if (!ring_pinned) {
+                cudaGetLastError();
+                ring = (uint8_t*)std::malloc(WeightFeed::RING);
+            }
+            if (!ring) err = "no RAM left for the picture reader";
+            return ring != nullptr;
+        }
+        if (!dalloc(&wscr, wscr_elems * (fp32 ? 4 : 2), err)) return false;
         if (!dalloc((void**)&d_fr, sizeof(fr), err)) return false;
         VCK(cudaMemcpy(d_fr, fr, sizeof(fr), cudaMemcpyHostToDevice));
         VCK(cudaGetLastError());
@@ -350,83 +506,137 @@ struct GpuVision {
     }
 
     bool encode(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
-        return fp32 ? encode_t<float>(chw, h, w, out, ms, err) : encode_t<bf16>(chw, h, w, out, ms, err);
+        VCK(cudaSetDevice(dev));
+        struct End {  // also when something throws
+            GpuVision& v;
+            bool ok = false;
+            ~End() {
+                if (!ok) {
+                    if (v.cp) cudaStreamSynchronize(v.cp);
+                    if (v.st) cudaStreamSynchronize(v.st);
+                    cudaGetLastError();  // the next picture would report this error as its own
+                }
+                v.feed.reset();
+                if (v.act) cudaFree(v.act);  // between two pictures the room is for the experts
+                v.act = nullptr;
+                v.act_bytes = 0;
+            }
+        } end{*this};
+        if (demand) {
+            if (!wake(err)) return false;
+            feed.reset(new WeightFeed(*demand, pieces, dev, ring));
+            if (!feed->start(err)) return false;
+        }
+        return end.ok = fp32 ? encode_t<float>(chw, h, w, out, ms, err) : encode_t<bf16>(chw, h, w, out, ms, err);
+    }
+
+    // The VRAM of a picture while it is read, n patches of 14 x 14 pixels: five matrices of n rows (the hidden state, its normalised copy, q, k and v), and the attention scores of some rows at a
+    // time. The rest goes where something is over: the pixels, the two halves of the feed-forward part and the projector in k and v, the result of the attention in the normalised copy.
+    // 0.6 GiB for the largest picture (1540 x 1540). With a place for each, and the scores of a whole head at once, it was 2.5
+    struct Room {
+        size_t mat = 0, scores = 0, total = 0;
+        int score_rows = 0, ffn_rows = 0;
+    };
+    static Room room(int h, int w, size_t E) {
+        Room r;
+        const size_t n = (size_t)(h / 14) * (size_t)(w / 14), row = n * 16 * (4 + E);  // the scores of a row for the 16 heads: fp32, then T after the softmax
+        r.mat = (n * 2048 * E + 255) / 256 * 256;
+        r.score_rows = (int)std::max<size_t>(1, std::min<size_t>(n, (128ull << 20) / row));
+        r.scores = (row * (size_t)r.score_rows + 511) / 256 * 256;
+        r.ffn_rows = (int)std::min<size_t>(n, (2 * r.mat + r.scores) / (2 * 6144 * E));
+        r.total = 5 * r.mat + r.scores;
+        return r;
     }
 
     template <typename T>
     bool encode_t(const float* chw, int h, int w, std::vector<uint16_t>& out, double ms[4], std::string& err) {
-        VCK(cudaSetDevice(dev));
-        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144;
+        const int hp = h / 14, wp = w / 14, n = hp * wp, D = 2048, FF = 6144, HEADS = 16;
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const float eps = 1e-5f;
         const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
-        const size_t nn = (size_t)n * n;
-        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
-        while (16 % hc) --hc;
-        size_t off = 0;
-        auto take = [&](size_t b) {
-            size_t o = off;
-            off += (b + 255) / 256 * 256;
-            return o;
-        };
-        const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
-        const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
-                     o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
-                     o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
-                     o_ob = take((size_t)nt * 3072 * 2);
-        if (off > act_bytes) {
-            if (act) cudaFree(act);
-            act = nullptr;
-            act_bytes = 0;
-            VCK(cudaMalloc(&act, off));
-            act_bytes = off;
+        const Room rm = room(h, w, E);
+        VCK(cudaMalloc(&act, rm.total + demand_bytes()));
+        act_bytes = rm.total + demand_bytes();
+        uint8_t* const base = (uint8_t*)act;
+        if (demand) {
+            places = base + rm.total;
+            wscr = places + 2 * place_bytes;
+            d_fr = (float*)((uint8_t*)wscr + up256(wscr_elems * E));
+            VCK(cudaMemcpyAsync(d_fr, fr, sizeof(fr), cudaMemcpyHostToDevice, st));
         }
-        uint8_t* base = (uint8_t*)act;
-        float* d_img = (float*)(base + o_img);
-        T *pt = (T*)(base + o_pt), *hid = (T*)(base + o_hid), *xn = (T*)(base + o_xn), *q = (T*)(base + o_q), *k = (T*)(base + o_k),
-          *v = (T*)(base + o_v), *ao = (T*)(base + o_ao), *a = (T*)(base + o_a), *b = (T*)(base + o_b), *P = (T*)(base + o_p),
-          *unf = (T*)(base + o_unf), *mg = (T*)(base + o_mg), *ai = (T*)(base + o_ai), *yo = (T*)(base + o_yo);
-        float* S = (float*)(base + o_s);
-        bf16* ob = (bf16*)(base + o_ob);
+        auto arrive = [&](int s) -> bool {  // the kernels launched after this find the weights of stage s
+            if (!demand) return true;
+            uint8_t* const at = places + (size_t)(s & 1) * place_bytes;
+            if (s >= 2) VCK(cudaStreamWaitEvent(cp, used[s & 1], 0));
+            if (!feed->send(stages[(size_t)s].end, at, cp, err)) return false;
+            VCK(cudaEventRecord(there[s & 1], cp));
+            VCK(cudaStreamWaitEvent(st, there[s & 1], 0));
+            for (const Name& x : stages[(size_t)s].names) *x.to = at + x.at;
+            return true;
+        };
+        auto leave = [&](int s) -> bool {  // and those launched after this do not need them
+            if (demand) VCK(cudaEventRecord(used[s & 1], st));
+            return true;
+        };
+        T *const hid = (T*)base, *const xn = (T*)(base + rm.mat), *const q = (T*)(base + 2 * rm.mat), *const k = (T*)(base + 3 * rm.mat), *const v = (T*)(base + 4 * rm.mat);
+        float* const S = (float*)(base + 5 * rm.mat);
+        T* const P = (T*)(base + 5 * rm.mat + ((size_t)n * HEADS * rm.score_rows * 4 + 255) / 256 * 256);
+        T* const ao = xn;  // xn is over once q, k and v are there
+        T *const a = k, *const b = a + (size_t)rm.ffn_rows * FF;  // k and v are over, and the scores behind them
+        float* const d_img = (float*)k;
+        T* const pt = v;
+        T* const unf = q;
+        size_t off = 3 * rm.mat;
+        auto take = [&](size_t bytes) { uint8_t* p = base + off; off += (bytes + 255) / 256 * 256; return p; };
+        T *const mg = (T*)take((size_t)nt * D * E), *const ai = (T*)take((size_t)nt * 3072 * E), *const yo = (T*)take((size_t)nt * 3072 * E);
+        bf16* const ob = (bf16*)take((size_t)nt * 3072 * 2);
 
         const double t0 = now_ms();
+        if (!arrive(0)) return false;
         VCK(cudaMemcpyAsync(d_img, chw, (size_t)3 * h * w * 4, cudaMemcpyHostToDevice, st));
         k_im2col<T><<<n, 128, 0, st>>>(d_img, h, w, wp, pt);
-        if (!blinear<T>(patch, pt, n, 588, a, err)) return false;
-        k_rmsnorm<T><<<n, 256, 0, st>>>(a, ln_pre, D, eps, hid);
+        if (!blinear<T>(patch, pt, n, 588, q, err)) return false;
+        k_rmsnorm<T><<<n, 256, 0, st>>>(q, ln_pre, D, eps, hid);
+        if (!leave(0)) return false;
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
         const double t1 = now_ms();
         const float scale = 1.0f / std::sqrt(128.0f), one = 1.f, zero = 0.f;
-        const unsigned g_nd = grid_for((size_t)n * D), g_nf = grid_for((size_t)n * FF);
+        const unsigned g_nd = grid_for((size_t)n * D);
         const cudaDataType_t dt = DT<T>::v;
-        for (const Layer& L : layers) {
+        for (int l = 0; l < (int)layers.size(); ++l) {
+            const Layer& L = layers[(size_t)l];
+            if (!arrive(l + 1)) return false;
             k_rmsnorm<T><<<n, 256, 0, st>>>(hid, L.attn_norm, D, eps, xn);
             if (!qlinear<T>(L.wq, xn, n, q, err) || !qlinear<T>(L.wk, xn, n, k, err) || !qlinear<T>(L.wv, xn, n, v, err)) return false;
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
-            for (int h0 = 0; h0 < 16; h0 += hc) {
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
+            for (int r0 = 0; r0 < n; r0 += rm.score_rows) {
+                const int r = std::min(rm.score_rows, n - r0);
+                const long long head = (long long)n * r;
+                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, r, 128, &one, k, dt, D, 128, q + (size_t)r0 * D, dt, D, 128,
+                                               &zero, S, CUDA_R_32F, n, head, HEADS, ctype(), CUBLAS_GEMM_DEFAULT));
+                k_softmax<T><<<(unsigned)(r * HEADS), 256, 0, st>>>(S, n, scale, P);
+                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, r, n, &one, v, dt, D, 128, P, dt, n, head,
+                                               &zero, ao + (size_t)r0 * D, dt, D, 128, HEADS, ctype(), CUBLAS_GEMM_DEFAULT));
             }
             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
             k_rmsnorm<T><<<n, 256, 0, st>>>(hid, L.ffn_norm, D, eps, xn);
-            if (!qlinear<T>(L.w1, xn, n, a, err) || !qlinear<T>(L.w3, xn, n, b, err)) return false;
-            k_swiglu<T><<<g_nf, 256, 0, st>>>(a, b, (size_t)n * FF);
-            if (!qlinear<T>(L.w2, a, n, q, err)) return false;
+            for (int r0 = 0; r0 < n; r0 += rm.ffn_rows) {
+                const int r = std::min(rm.ffn_rows, n - r0);
+                const T* const x = xn + (size_t)r0 * D;
+                if (!qlinear<T>(L.w1, x, r, a, err) || !qlinear<T>(L.w3, x, r, b, err)) return false;
+                k_swiglu<T><<<grid_for((size_t)r * FF), 256, 0, st>>>(a, b, (size_t)r * FF);
+                if (!qlinear<T>(L.w2, a, r, q + (size_t)r0 * D, err)) return false;
+            }
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
+            if (!leave(l + 1)) return false;
         }
         VCK(cudaGetLastError());
         VCK(cudaStreamSynchronize(st));
         const double t2 = now_ms();
+        if (!arrive(STAGES - 1)) return false;
         k_rmsnorm<T><<<n, 256, 0, st>>>(hid, pre_mm, D, eps, xn);
         k_unfold<T><<<nt, 256, 0, st>>>(xn, wp, gw, D, unf);
         if (!blinear<T>(merger, unf, nt, 8192, mg, err)) return false;
@@ -461,7 +671,8 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // front end
 // ------------------------------------------------------------------------------------------------
 struct NcxVisionImpl {
-    bool gpu = false;
+    bool gpu = false, demand = false;
+    ncx::Pack pk;  // on demand, the file stays open
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -469,22 +680,23 @@ struct NcxVisionImpl {
 NcxVision::NcxVision() {}
 NcxVision::~NcxVision() {}
 
-bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
+bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err, bool on_demand) {
     err.clear();
     impl.reset(new NcxVisionImpl());
-    ncx::Pack pk;
+    ncx::Pack& pk = impl->pk;
     if (!pk.open(vision_pack, err)) return false;
     if (!pk.find("vision_encoder.patch_conv.weight")) {
         err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
         return false;
     }
     impl->gpu = use_gpu;
+    impl->demand = use_gpu && on_demand;
     if (use_gpu) {
         impl->g.reset(new GpuVision());
         impl->g->dev = cuda_device;
         impl->g->fp32 = fp32_activations;
         impl->g->tf32 = allow_tf32;
-        if (!impl->g->load(pk, err)) {
+        if (!impl->g->load(pk, impl->demand, err)) {
             impl.reset();
             return false;
         }
@@ -497,6 +709,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             return false;
         }
     }
+    if (!impl->demand) pk.close();
     return true;
 }
 
@@ -511,18 +724,26 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
-    return impl->gpu ? impl->g->encode(chw, h, w, out, last_ms, err) : impl->c->encode(chw, h, w, out, last_ms, err);
+    if (!impl->gpu) return impl->c->encode(chw, h, w, out, last_ms, err);
+    const bool ok = impl->g->encode(chw, h, w, out, last_ms, err);
+    if (impl->demand) impl->pk.renew_readers();  // what they read stays in the cache of the system, but no longer counts as used
+    return ok;
 }
 
 size_t NcxVision::vram_bytes() const {
     if (!impl || !impl->gpu) return 0;
     return impl->g->weight_bytes + impl->g->act_bytes;
 }
+size_t NcxVision::work_bytes(int h, int w) const {
+    if (!impl || !impl->gpu) return 0;
+    return GpuVision::room(h, w, impl->g->fp32 ? 4 : 2).total + impl->g->demand_bytes() + (impl->g->cb ? 0 : 32ull << 20);  // cuBLAS starts with the first picture (8 MiB measured), and stays
+}
 size_t NcxVision::ram_bytes() const {
     if (!impl) return 0;
     return impl->gpu ? 0 : impl->c->ram_bytes();
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
+bool NcxVision::on_demand() const { return impl && impl->demand; }
 
 bool ncx_vision_pick_gpu(const std::string& mode, int dev, std::string* why) {
     if (mode == "cpu") {

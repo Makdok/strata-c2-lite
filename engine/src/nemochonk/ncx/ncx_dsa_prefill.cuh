@@ -8,10 +8,6 @@
 //      - Portable HIP / sm<80 fallback: 16-warp shared-KV whole-row MQA (zero split-KV merge launch).
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
-#if defined(STRATA_USE_HIP)
-#include "ncx_r3_dsa.cuh"
-#include "ncx_r3_mqa.cuh"
-#endif
 
 namespace ncx {
 namespace dsapp {
@@ -685,16 +681,13 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
         return true;
     }
 #else
-    (void)sm_ver;
-    if (r3dsa::launch_scores(q_idx, w_idx, idx_k_cache, scores, pos_start, T, pos_start + T, idx_heads, idx_dim, st)) return true;
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
+    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)sm_ver; (void)st;
 #endif
     return false;
 }
 
 static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
-    if (r3dsa::launch_topk(scores, stride, topk_out, pos_start, T, topk, st)) { ++r3_switch.topk_runs; return; }
-#endif
     k_topk_det_fast<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
 
@@ -714,7 +707,6 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
     }
 #else
     (void)sm_ver;
-    if (r3mqa::launch_mqa(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st)) { ++r3_switch.mqa_runs; return true; }
 #endif
     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
     return true;

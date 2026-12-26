@@ -94,7 +94,10 @@ __device__ __forceinline__ void read_raw(Raw& o, const __nv_bfloat16* __restrict
     const __nv_bfloat16* row = fused + (size_t)min(t, T - 1) * FUSED_STRIDE;
     o.d = row[D_OFF + h]; o.b[0] = row[B_OFF + h * 3]; o.b[1] = row[B_OFF + h * 3 + 1]; o.b[2] = row[B_OFF + h * 3 + 2];
 }
-// p[r] = S[r] . k, then the sum over the wave. FMA order: the one the compiler gives x*kx + y*ky + z*kz + w*kw in strided.
+// a . b with the FMA order written out. Left to the compiler, x*x + y*y + z*z + w*w is summed in another order from one version, or one line, to the next:
+// a last bit of difference between this kernel and k_gdp_scan_strided, that `hiptest` reports.
+__device__ __forceinline__ float dot4(const float4& a, const float4& b) { return fmaf(a.w, b.w, fmaf(a.z, b.z, fmaf(a.x, b.x, a.y * b.y))); }
+// p[r] = S[r] . k in the order of dot4(), then the sum over the wave.
 __device__ __forceinline__ void dot8(float (&p)[8], const float4 (&S)[8], const float4 k) {
     #pragma unroll
     for (int r = 0; r < 8; ++r) p[r] = S[r].y * k.y;
@@ -187,7 +190,7 @@ __global__ void __launch_bounds__(32) k_gdp_r3_seq(
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 k[j][u] = bfx4(next.kq[j][u]);
-                n[j * 4 + u] = k[j][u].x * k[j][u].x + k[j][u].y * k[j][u].y + k[j][u].z * k[j][u].z + k[j][u].w * k[j][u].w;
+                n[j * 4 + u] = dot4(k[j][u], k[j][u]);
             }
         }
         #pragma unroll
